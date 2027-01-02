@@ -589,6 +589,55 @@ impl ObstacleFootprint {
         }
     }
 
+    /// Returns `true` iff `(px, pz)` lies strictly inside this obstacle's inflated open XZ
+    /// footprint (`radius = max(r, 0.0)`) using the exact same Shewchuk `Exp` predicates as
+    /// [`Self::push_out_xz`] and [`Self::blocked_interval_on_segment`].
+    pub(crate) fn contains_open_xz_f64(&self, px: f64, pz: f64, r: f64) -> bool {
+        if !px.is_finite() || !pz.is_finite() || !r.is_finite() || !self.is_finite_footprint() {
+            return false;
+        }
+        let r = dmath::max_f64(r, 0.0);
+        match self.kind {
+            ObstacleShape::Cylinder => {
+                let hr = self.half_extents.x as f64;
+                if hr < 0.0 {
+                    return false;
+                }
+                let r_exp = Exp::from_two_sum(hr, r);
+                if r_exp.sign() <= 0 {
+                    return false;
+                }
+                let dx = Exp::from_two_sum(px, -(self.center.x as f64));
+                let dz = Exp::from_two_sum(pz, -(self.center.z as f64));
+                exp_open_disk_margin(&dx, &dz, &r_exp).is_some()
+            }
+            ObstacleShape::Box => {
+                let Some(b) = self.project_box_local_exact(px, pz) else {
+                    return false;
+                };
+                if !b.dx_out.is_zero() || !b.dz_out.is_zero() {
+                    let r_s = scale_by_pow2(r, -b.shift_a);
+                    let r_exp = Exp::from_scalar(r_s);
+                    exp_open_disk_margin(&b.dx_out, &b.dz_out, &r_exp).is_some()
+                } else if r > 0.0 {
+                    true
+                } else {
+                    let pen_x = if b.lx.sign() >= 0 {
+                        b.lx_over.negated()
+                    } else {
+                        b.lx_under.negated()
+                    };
+                    let pen_z = if b.lz.sign() >= 0 {
+                        b.lz_over.negated()
+                    } else {
+                        b.lz_under.negated()
+                    };
+                    pen_x.sign() > 0 && pen_z.sign() > 0
+                }
+            }
+        }
+    }
+
     /// Computes the exact `f64` unit XZ outward normal from this obstacle's footprint at
     /// `(px, pz)` using the same error-free `Exp` projections as [`Self::push_out_xz`].
     ///
@@ -745,53 +794,10 @@ impl ObstacleFootprint {
             return None;
         }
         let (y_lo, y_hi) = self.vertical_band_f64(0.5)?;
-        let ax = a.x as f64;
-        let az = a.z as f64;
-        let bx = b.x as f64;
-        let bz = b.z as f64;
-        let ay = a.y as f64;
-        let by = b.y as f64;
-        let dy = by - ay;
-        let (yt0, sa_x, sa_z, yt1, sb_x, sb_z, y_clipped) = if dy == 0.0 {
-            if ay < y_lo || ay > y_hi {
-                return None;
-            }
-            (0.0_f64, ax, az, 1.0_f64, bx, bz, false)
-        } else {
-            if (ay > y_hi && by > y_hi) || (ay < y_lo && by < y_lo) {
-                return None;
-            }
-            let clipped = ay < y_lo || ay > y_hi || by < y_lo || by > y_hi;
-            let (mut t0, mut x0, mut z0) = if dy > 0.0 && ay < y_lo {
-                clip_y_plane([ax, az], [bx, bz], y_lo - ay, by - y_lo, dy)
-            } else if dy < 0.0 && ay > y_hi {
-                clip_y_plane([ax, az], [bx, bz], ay - y_hi, y_hi - by, -dy)
-            } else {
-                (0.0_f64, ax, az)
-            };
-            let (mut t1, mut x1, mut z1) = if dy > 0.0 && by > y_hi {
-                clip_y_plane([ax, az], [bx, bz], y_hi - ay, by - y_hi, dy)
-            } else if dy < 0.0 && by < y_lo {
-                clip_y_plane([ax, az], [bx, bz], ay - y_lo, y_lo - by, -dy)
-            } else {
-                (1.0_f64, bx, bz)
-            };
-            let y_enters_open = dmath::min_f64(ay, by) < y_hi && dmath::max_f64(ay, by) > y_lo;
-            if t0 > t1 {
-                if !y_enters_open {
-                    return None;
-                }
-                std::mem::swap(&mut t0, &mut t1);
-                std::mem::swap(&mut x0, &mut x1);
-                std::mem::swap(&mut z0, &mut z1);
-            } else if t0 == t1 && !y_enters_open {
-                return None;
-            }
-            (t0, x0, z0, t1, x1, z1, clipped)
-        };
+        let (yt0, sa_x, sa_z, yt1, sb_x, sb_z, y_clipped) = clip_segment_y_band(a, b, y_lo, y_hi)?;
 
         let r = dmath::max_f64(radius as f64, 0.0);
-        if ax == bx && az == bz {
+        if a.x == b.x && a.z == b.z {
             let hit = if use_fast_reject {
                 self.push_out_xz_unchecked_y(a.x, a.z, radius).is_some()
             } else {
@@ -966,7 +972,13 @@ impl ObstacleFootprint {
 /// and commutative midpoint `0.5 * (a + b)` on exact `d_p == d_q` ties), avoiding
 /// `1.0 - (1.0 - s)` double rounding so `(a, b)` and `(b, a)` agree bit-for-bit.
 #[inline]
-fn clip_y_plane(a: [f64; 2], b: [f64; 2], d_p: f64, d_q: f64, dy_abs: f64) -> (f64, f64, f64) {
+pub(crate) fn clip_y_plane(
+    a: [f64; 2],
+    b: [f64; 2],
+    d_p: f64,
+    d_q: f64,
+    dy_abs: f64,
+) -> (f64, f64, f64) {
     if d_p < d_q {
         let t = dmath::clamp_f64(d_p / dy_abs, 0.0, 1.0);
         (t, a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
@@ -980,6 +992,62 @@ fn clip_y_plane(a: [f64; 2], b: [f64; 2], d_p: f64, d_q: f64, dy_abs: f64) -> (f
     } else {
         (0.5, 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
     }
+}
+
+/// Clips segment `[a, b]` to vertical band `[y_lo, y_hi]` in `f64` using [`clip_y_plane`],
+/// returning `(yt0, sa_x, sa_z, yt1, sb_x, sb_z, y_clipped)` or `None` when outside the band.
+///
+/// Precondition: `a`, `b`, `y_lo`, and `y_hi` are finite with `y_lo <= y_hi`.
+#[inline]
+pub(crate) fn clip_segment_y_band(
+    a: Vec3,
+    b: Vec3,
+    y_lo: f64,
+    y_hi: f64,
+) -> Option<(f64, f64, f64, f64, f64, f64, bool)> {
+    let ax = a.x as f64;
+    let az = a.z as f64;
+    let bx = b.x as f64;
+    let bz = b.z as f64;
+    let ay = a.y as f64;
+    let by = b.y as f64;
+    let dy = by - ay;
+    if dy == 0.0 {
+        if ay < y_lo || ay > y_hi {
+            return None;
+        }
+        return Some((0.0_f64, ax, az, 1.0_f64, bx, bz, false));
+    }
+    if (ay > y_hi && by > y_hi) || (ay < y_lo && by < y_lo) {
+        return None;
+    }
+    let clipped = ay < y_lo || ay > y_hi || by < y_lo || by > y_hi;
+    let (mut t0, mut x0, mut z0) = if dy > 0.0 && ay < y_lo {
+        clip_y_plane([ax, az], [bx, bz], y_lo - ay, by - y_lo, dy)
+    } else if dy < 0.0 && ay > y_hi {
+        clip_y_plane([ax, az], [bx, bz], ay - y_hi, y_hi - by, -dy)
+    } else {
+        (0.0_f64, ax, az)
+    };
+    let (mut t1, mut x1, mut z1) = if dy > 0.0 && by > y_hi {
+        clip_y_plane([ax, az], [bx, bz], y_hi - ay, by - y_hi, dy)
+    } else if dy < 0.0 && by < y_lo {
+        clip_y_plane([ax, az], [bx, bz], ay - y_lo, y_lo - by, -dy)
+    } else {
+        (1.0_f64, bx, bz)
+    };
+    let y_enters_open = dmath::min_f64(ay, by) < y_hi && dmath::max_f64(ay, by) > y_lo;
+    if t0 > t1 {
+        if !y_enters_open {
+            return None;
+        }
+        std::mem::swap(&mut t0, &mut t1);
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut z0, &mut z1);
+    } else if t0 == t1 && !y_enters_open {
+        return None;
+    }
+    Some((t0, x0, z0, t1, x1, z1, clipped))
 }
 
 /// Computes `t in [0.0, 1.0]` from complementary non-negative distances `d_p + d_q == va_abs`
@@ -2682,7 +2750,7 @@ pub fn raycast_nav(
     end: Vec3,
     area_mask: u32,
 ) -> Result<NavRaycastHit, Error> {
-    let (hit, _) = raycast_nav_walk::<false, _>(mesh, start, end, area_mask, |_, _| false)?;
+    let (hit, _) = raycast_nav_walk::<false, _>(mesh, start, end, area_mask, |_, _, _, _| false)?;
     Ok(hit)
 }
 
@@ -2696,12 +2764,26 @@ pub(crate) fn raycast_nav_checked<F>(
     start: NavPoint,
     end: Vec3,
     area_mask: u32,
-    segment_blocked: F,
+    mut segment_blocked: F,
 ) -> Result<(NavRaycastHit, bool), Error>
 where
     F: FnMut(Vec3, Vec3) -> bool,
 {
-    raycast_nav_walk::<true, F>(mesh, start, end, area_mask, segment_blocked)
+    raycast_nav_walk::<true, _>(mesh, start, end, area_mask, |_, a, b, _| {
+        segment_blocked(a, b)
+    })
+}
+
+/// One piecewise-linear 3D leg traced during [`move_along_surface_traced`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SurfaceLeg {
+    /// Walkable polygon containing this leg (or the pre-riser polygon when `is_riser == true`).
+    pub poly: Option<u32>,
+    pub a: Vec3,
+    pub b: Vec3,
+    /// `true` for a vertical stepped-portal riser connecting two distinct polygon heights at the
+    /// same XZ position (`a.xz == b.xz`, `a.y != b.y`).
+    pub is_riser: bool,
 }
 
 #[inline(always)]
@@ -2713,7 +2795,7 @@ fn raycast_nav_walk<const CHECK_SEGMENTS: bool, F>(
     mut segment_blocked: F,
 ) -> Result<(NavRaycastHit, bool), Error>
 where
-    F: FnMut(Vec3, Vec3) -> bool,
+    F: FnMut(u32, Vec3, Vec3, bool) -> bool,
 {
     let polys = mesh.polys();
     if (start.poly as usize) >= polys.len() {
@@ -2752,7 +2834,7 @@ where
     if disp_len <= 1e-6 {
         let y = mesh.poly_surface_y(start.poly, start.pos.x, start.pos.z);
         let point = Vec3::new(start.pos.x, y, start.pos.z);
-        let blocked = CHECK_SEGMENTS && segment_blocked(start.pos, point);
+        let blocked = CHECK_SEGMENTS && segment_blocked(start.poly, start.pos, point, false);
         return Ok((
             NavRaycastHit {
                 hit_wall: false,
@@ -2772,15 +2854,15 @@ where
         }
         let poly = &polys[poly_idx as usize];
         if poly_is_planar(verts, poly) {
-            return cb(a, b);
+            return cb(poly_idx, a, b, false);
         }
         let mut pts = [Vec3::ZERO; MAX_POLY_VERTS];
         let count = poly_surface_segment_points(mesh, poly_idx, false, a, b, &mut pts);
         if count <= 1 {
-            return cb(a, b);
+            return cb(poly_idx, a, b, false);
         }
         for w in pts[..count].windows(2) {
-            if cb(w[0], w[1]) {
+            if cb(poly_idx, w[0], w[1], false) {
                 return true;
             }
         }
@@ -2915,7 +2997,7 @@ where
                 }
                 let ey_nb = mesh.poly_surface_y(nb, ex, ez);
                 let enter_nb = Vec3::new(ex, ey_nb, ez);
-                if ey_nb != ey_cur && segment_blocked(exit_cur, enter_nb) {
+                if ey_nb != ey_cur && segment_blocked(cur_poly, exit_cur, enter_nb, true) {
                     return Ok((
                         NavRaycastHit {
                             hit_wall: false,
@@ -2980,6 +3062,35 @@ pub fn move_along_surface(
     target: Vec3,
     area_mask: u32,
 ) -> Result<NavPoint, Error> {
+    let mut unused = Vec::new();
+    move_along_surface_core::<false>(mesh, start, target, area_mask, &mut unused)
+}
+
+/// Bit-identical to [`move_along_surface`], additionally recording every traversed 3D
+/// surface leg (including non-planar fan sub-segments, stepped risers, continuous wall-slide
+/// legs — bridging the `1e-4 m` inward wall-pullback with a single chord from the wall hit
+/// so flush wall slides follow the true boundary without synthetic perpendicular spikes, at
+/// the trade-off of `<= 1e-4 m` lateral chord offset near the wall — and final polygon
+/// projection) into `legs`.
+pub(crate) fn move_along_surface_traced(
+    mesh: &NavMesh,
+    start: NavPoint,
+    target: Vec3,
+    area_mask: u32,
+    legs: &mut Vec<SurfaceLeg>,
+) -> Result<NavPoint, Error> {
+    legs.clear();
+    move_along_surface_core::<true>(mesh, start, target, area_mask, legs)
+}
+
+#[inline(always)]
+fn move_along_surface_core<const TRACE: bool>(
+    mesh: &NavMesh,
+    start: NavPoint,
+    target: Vec3,
+    area_mask: u32,
+    legs: &mut Vec<SurfaceLeg>,
+) -> Result<NavPoint, Error> {
     let polys = mesh.polys();
     if (start.poly as usize) >= polys.len() {
         return Err(nav_err(format!(
@@ -2998,6 +3109,14 @@ pub fn move_along_surface(
     }
     if (polys[start.poly as usize].area_mask & area_mask) == 0 {
         let (clamped, _) = mesh.closest_point_on_poly(start.poly, start.pos);
+        if TRACE && clamped != start.pos {
+            legs.push(SurfaceLeg {
+                poly: Some(start.poly),
+                a: start.pos,
+                b: clamped,
+                is_riser: false,
+            });
+        }
         return Ok(NavPoint {
             pos: clamped,
             poly: start.poly,
@@ -3007,6 +3126,7 @@ pub fn move_along_surface(
 
     let mut cur = start;
     let mut rem = Vec3::new(target.x - start.pos.x, 0.0, target.z - start.pos.z);
+    let mut pending_wall_start: Option<Vec3> = None;
 
     for _ in 0..4 {
         if rem.x * rem.x + rem.z * rem.z <= 1e-10 {
@@ -3017,7 +3137,26 @@ pub fn move_along_surface(
             dmath::clamp(cur.pos.y, -MAX_NAV_COORD, MAX_NAV_COORD),
             dmath::clamp(cur.pos.z + rem.z, -MAX_NAV_COORD, MAX_NAV_COORD),
         );
-        let hit = raycast_nav(mesh, cur, dest, area_mask)?;
+        let hit = if TRACE {
+            let (h, _) =
+                raycast_nav_walk::<true, _>(mesh, cur, dest, area_mask, |poly, a, b, is_riser| {
+                    let leg_a = if is_riser {
+                        a
+                    } else {
+                        pending_wall_start.take().unwrap_or(a)
+                    };
+                    legs.push(SurfaceLeg {
+                        poly: Some(poly),
+                        a: leg_a,
+                        b,
+                        is_riser,
+                    });
+                    false
+                })?;
+            h
+        } else {
+            raycast_nav(mesh, cur, dest, area_mask)?
+        };
         let moved = Vec3::new(hit.point.x - cur.pos.x, 0.0, hit.point.z - cur.pos.z);
         cur = NavPoint {
             pos: hit.point,
@@ -3030,9 +3169,13 @@ pub fn move_along_surface(
         let leftover = rem - moved;
         if let Some(wn) = try_normalize_xz(hit.normal) {
             // Pull back a tiny epsilon inward from the wall edge so the slide ray starts cleanly inside.
+            let prev_pos = pending_wall_start.take().unwrap_or(cur.pos);
             let nudged = cur.pos - wn * 1e-4;
             let (inward_pos, _) = mesh.closest_point_on_poly(cur.poly, nudged);
             cur.pos = inward_pos;
+            if TRACE && inward_pos != prev_pos {
+                pending_wall_start = Some(prev_pos);
+            }
             let vn = leftover.x * wn.x + leftover.z * wn.z;
             rem = if vn > 0.0 {
                 Vec3::new(leftover.x - wn.x * vn, 0.0, leftover.z - wn.z * vn)
@@ -3046,6 +3189,17 @@ pub fn move_along_surface(
 
     // Clamp strictly onto `cur.poly` so floating-point rounding never drifts outside.
     let (clamped, _) = mesh.closest_point_on_poly(cur.poly, cur.pos);
+    if TRACE {
+        let tail_start = pending_wall_start.take().unwrap_or(cur.pos);
+        if clamped != tail_start {
+            legs.push(SurfaceLeg {
+                poly: Some(cur.poly),
+                a: tail_start,
+                b: clamped,
+                is_riser: false,
+            });
+        }
+    }
     Ok(NavPoint {
         pos: clamped,
         poly: cur.poly,

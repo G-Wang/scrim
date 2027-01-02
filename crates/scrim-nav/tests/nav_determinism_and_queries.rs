@@ -19500,3 +19500,733 @@ fn issue_360_close_start_four_peer_row_retreat_and_controls() {
         );
     }
 }
+
+#[test]
+fn issue_364_swept_step_never_crosses_local_obstacle() {
+    use scrim_math::dmath;
+    use scrim_math::spatial::quat_from_rotation_y;
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let quad = |half: f32| {
+        NavMesh::from_polys(
+            vec![
+                p(-half, -half),
+                p(-half, half),
+                p(half, half),
+                p(half, -half),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap()
+    };
+    let min_seg_dist_xz = |a: Vec3, b: Vec3, c: Vec3| -> f64 {
+        let abx = b.x as f64 - a.x as f64;
+        let abz = b.z as f64 - a.z as f64;
+        let acx = c.x as f64 - a.x as f64;
+        let acz = c.z as f64 - a.z as f64;
+        let len_sq = abx * abx + abz * abz;
+        let t = if len_sq > 0.0 {
+            dmath::clamp_f64((acx * abx + acz * abz) / len_sq, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = a.x as f64 + abx * t - c.x as f64;
+        let dz = a.z as f64 + abz * t - c.z as f64;
+        (dx * dx + dz * dz).sqrt()
+    };
+
+    let app = nav_app(30);
+
+    // 1. Exact Issue #364 repro + speed sweep across all tunneling regimes (3.0 control,
+    //    7.5 exact-center, 9.0 far-hemisphere, 12.0 far-rim, 15.0 clear-to-clear, 30.0 far jump).
+    for speed in [3.0_f32, 7.5, 9.0, 12.0, 15.0, 30.0] {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let post = s.world.spawn();
+        s.world.insert(post, Transform::default());
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        let start = p(-0.25, 0.0);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, speed).with_target(p(18.0, 0.0));
+        agent.velocity = p(speed, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let min_d = min_seg_dist_xz(start, q, Vec3::ZERO);
+        assert!(
+            q.x >= -0.15 - 1e-3 && q.x <= -0.15 + 1e-5,
+            "speed={speed}: integrated step should advance to near side of post without crossing: start={start:?} end={q:?}"
+        );
+        assert!(
+            min_d >= 0.15 - 1e-5,
+            "speed={speed}: step segment penetrated inflated post (min_d={min_d}): start={start:?} end={q:?}"
+        );
+
+        // Multi-tick continuation at 15 m/s: agent must never tunnel through the post on any tick.
+        if speed == 15.0 {
+            let mut prev = q;
+            for tick in 1..30 {
+                s.step().unwrap();
+                let cur = s.world.column::<Transform>().get(e).unwrap().translation;
+                let step_d = min_seg_dist_xz(prev, cur, Vec3::ZERO);
+                assert!(
+                    step_d >= 0.15 - 1e-4,
+                    "speed=15 tick={tick}: multi-tick step penetrated post (min_d={step_d}): prev={prev:?} cur={cur:?}"
+                );
+                prev = cur;
+            }
+        }
+    }
+
+    // 2. Genuine tangent (z = 0.15) and different vertical decks (y = +5.0, y = -5.0) stay unobstructed.
+    for (label, start, target, post_y) in [
+        ("tangent", p(-0.25, 0.15), p(18.0, 0.15), 0.0_f32),
+        ("upper_deck", p(-0.25, 0.0), p(18.0, 0.0), 5.0_f32),
+        ("lower_deck", p(-0.25, 0.0), p(18.0, 0.0), -5.0_f32),
+    ] {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let post = s.world.spawn();
+        s.world.insert(
+            post,
+            Transform::from_translation(Vec3::new(0.0, post_y, 0.0)),
+        );
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, 15.0).with_target(target);
+        agent.velocity = p(15.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            q.x > 0.20,
+            "{label} must remain unobstructed at speed=15: start={start:?} end={q:?}"
+        );
+    }
+
+    // 3. Sloped ramp: post on the same ramp blocks a fast step on the near side.
+    {
+        let ramp = NavMesh::from_polys(
+            vec![
+                Vec3::new(-10.0, 0.0, -5.0),
+                Vec3::new(-10.0, 0.0, 5.0),
+                Vec3::new(10.0, 2.0, 5.0),
+                Vec3::new(10.0, 2.0, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(ramp);
+        let post = s.world.spawn();
+        s.world
+            .insert(post, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)));
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(Vec3::new(-0.25, 0.975, 0.0)));
+        let mut agent = NavAgent::new(0.1, 15.0).with_target(Vec3::new(9.0, 1.9, 0.0));
+        agent.velocity = p(15.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let min_d = min_seg_dist_xz(Vec3::new(-0.25, 0.975, 0.0), q, Vec3::ZERO);
+        assert!(
+            q.x >= -0.15 - 1e-3 && q.x <= -0.15 + 1e-4 && min_d >= 0.15 - 1e-4,
+            "same-deck sloped ramp post must advance to near side without crossing: end={q:?} min_d={min_d}"
+        );
+    }
+
+    // 4. Rotated thin box (`blocks_path = false`) blocks fast step on near side.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let post = s.world.spawn();
+        s.world.insert(
+            post,
+            Transform {
+                rotation: quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+                ..Transform::default()
+            },
+        );
+        let mut obstacle = NavObstacle::cuboid(0.05, 1.0, 0.8);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        let start = p(-0.5, 0.0);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, 30.0).with_target(p(18.0, 0.0));
+        agent.velocity = p(30.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let rot_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+            ObstacleShape::Box,
+            Vec3::new(0.05, 1.0, 0.8),
+            false,
+        );
+        assert!(
+            q.x > -0.5 && q.x < 0.0,
+            "rotated thin box must advance past start and stay on near side: end={q:?}"
+        );
+        assert!(
+            rot_fp.push_out_xz(q, 0.1).is_none(),
+            "rotated thin box final position must be clear: end={q:?}"
+        );
+        assert!(
+            rot_fp.blocked_interval_on_segment(start, q, 0.1).is_none(),
+            "rotated thin box step segment must not penetrate footprint: start={start:?} end={q:?}"
+        );
+    }
+
+    // 5. Indexed obstacle path (>= 64 sparse cylinders + >= 4 agents with r <= 2.0), covering
+    //    both the 30 Hz local Issue #364 crossing AND a 2 Hz 49 m multi-stripe diagonal jump
+    //    (`(-18, -18) -> (+16.65, +16.65)`, stripes 13 -> 2) where endpoint-only `near(start) | near(end)`
+    //    strictly misses stripe 0 at `(0, 0)`.
+    {
+        let spawn_sparse_indexed_posts = |world: &mut scrim_core::World| {
+            let spawn_post = |w: &mut scrim_core::World, x: f32, z: f32| {
+                let post = w.spawn();
+                w.insert(post, Transform::from_translation(p(x, z)));
+                let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+                obstacle.blocks_path = false;
+                w.insert(post, obstacle);
+            };
+            // 65 sparse cylinders (triggers indexed path with a partial second 64-item block).
+            spawn_post(world, 0.0, 0.0);
+            for i in 0..64 {
+                let x = -120.0 + (i as f32) * 4.0;
+                let z = if i % 2 == 0 { -100.0 } else { 100.0 };
+                spawn_post(world, x, z);
+            }
+        };
+
+        // 5a. 30 Hz indexed local Issue #364 crossing.
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(150.0));
+        spawn_sparse_indexed_posts(&mut s.world);
+        let e0 = s.world.spawn();
+        s.world
+            .insert(e0, Transform::from_translation(p(-0.25, 0.0)));
+        let mut a0 = NavAgent::new(0.1, 15.0).with_target(p(18.0, 0.0));
+        a0.velocity = p(15.0, 0.0);
+        s.world.insert(e0, a0);
+        for idx in 0..3 {
+            let extra = s.world.spawn();
+            s.world.insert(
+                extra,
+                Transform::from_translation(p(-60.0 + idx as f32 * 10.0, -60.0)),
+            );
+            s.world.insert(extra, NavAgent::new(0.1, 2.0));
+        }
+        s.step().unwrap();
+        let q0 = s.world.column::<Transform>().get(e0).unwrap().translation;
+        let center_fp_5a = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.05, 1.0, 0.05),
+            false,
+        );
+        let min_d0 = min_seg_dist_xz(p(-0.25, 0.0), q0, Vec3::ZERO);
+        assert!(
+            q0.x >= -0.15 - 1e-3 && q0.x <= -0.15 + 1e-5 && min_d0 >= 0.15 - 1e-5,
+            "indexed local crossing must advance to near side without crossing: q0={q0:?} min_d0={min_d0}"
+        );
+        assert!(center_fp_5a.push_out_xz(q0, 0.1).is_none());
+        assert!(
+            center_fp_5a
+                .blocked_interval_on_segment(p(-0.25, 0.0), q0, 0.1)
+                .is_none()
+        );
+
+        // 5b. 2 Hz (`dt = 0.5 s`, `speed = 98.0 m/s <= 100.0`, target `(140, 140)` so
+        //     `braking_approach_speed = 105.7 > 98.0`) 49 m single-tick diagonal step from
+        //     `(-18, -18)` (stripe 13) to `(+16.65, +16.65)` (stripe 2, verified by the
+        //     no-center-post control) across `(0, 0)` (stripe 0, disjoint from both endpoint
+        //     3-stripe neighborhoods `{12,13,14}` and `{1,2,3}`).
+        let app2 = nav_app(2);
+        let run_5b = |with_center_post: bool| -> Vec3 {
+            let mut s2 = default_sim(&app2);
+            s2.world.opaque_mut::<NavMesh>().replace(quad(150.0));
+            if with_center_post {
+                spawn_sparse_indexed_posts(&mut s2.world);
+            } else {
+                for i in 0..64 {
+                    let x = -120.0 + (i as f32) * 4.0;
+                    let z = if i % 2 == 0 { -100.0 } else { 100.0 };
+                    let post = s2.world.spawn();
+                    s2.world.insert(post, Transform::from_translation(p(x, z)));
+                    let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+                    obstacle.blocks_path = false;
+                    s2.world.insert(post, obstacle);
+                }
+            }
+            let e1 = s2.world.spawn();
+            let start1 = p(-18.0, -18.0);
+            s2.world.insert(e1, Transform::from_translation(start1));
+            let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+            let mut a1 = NavAgent::new(0.1, 98.0).with_target(p(140.0, 140.0));
+            a1.velocity = p(98.0 * inv_s2, 98.0 * inv_s2);
+            s2.world.insert(e1, a1);
+            for idx in 0..3 {
+                let extra = s2.world.spawn();
+                s2.world.insert(
+                    extra,
+                    Transform::from_translation(p(-60.0 + idx as f32 * 10.0, -60.0)),
+                );
+                s2.world.insert(extra, NavAgent::new(0.1, 2.0));
+            }
+            s2.step().unwrap();
+            s2.world.column::<Transform>().get(e1).unwrap().translation
+        };
+
+        let q1_control = run_5b(false);
+        assert!(
+            q1_control.x >= 16.0 && q1_control.z >= 16.0,
+            "5b no-center-post control must land in stripe 2 (>= 16.0, disjoint from stripe 0): q1_control={q1_control:?}"
+        );
+        let start1 = p(-18.0, -18.0);
+        let q1 = run_5b(true);
+        let min_d1 = min_seg_dist_xz(start1, q1, Vec3::ZERO);
+        let center_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.05, 1.0, 0.05),
+            false,
+        );
+        assert!(
+            q1.x > -1.0 && q1.z > -1.0 && q1.x < 0.0 && q1.z < 0.0 && min_d1 >= 0.15 - 1e-5,
+            "indexed multi-stripe diagonal step must advance to and clamp before midpoint post (0, 0): q1={q1:?} min_d1={min_d1}"
+        );
+        assert!(center_fp.push_out_xz(q1, 0.1).is_none());
+        assert!(
+            center_fp
+                .blocked_interval_on_segment(start1, q1, 0.1)
+                .is_none()
+        );
+    }
+
+    // 6. `integrate_transforms = false` retains caller ownership of motion.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        s.world.resource_mut::<NavConfig>().integrate_transforms = false;
+        let post = s.world.spawn();
+        s.world.insert(post, Transform::default());
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        let start = p(-0.25, 0.0);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, 15.0).with_target(p(18.0, 0.0));
+        agent.velocity = p(15.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let vel = s.world.column::<NavAgent>().get(e).unwrap().velocity;
+        assert_eq!(
+            q.to_array().map(f32::to_bits),
+            start.to_array().map(f32::to_bits),
+            "integrate_transforms=false must never mutate Transform"
+        );
+        assert!(vel.is_finite() && vel.x > 0.0, "vel={vel:?}");
+    }
+
+    // 7. `snap_to_surface = false` also prevents swept crossing.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        s.world.resource_mut::<NavConfig>().snap_to_surface = false;
+        let post = s.world.spawn();
+        s.world.insert(post, Transform::default());
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.25, 0.0)));
+        let mut agent = NavAgent::new(0.1, 15.0).with_target(p(18.0, 0.0));
+        agent.velocity = p(15.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let min_d = min_seg_dist_xz(p(-0.25, 0.0), q, Vec3::ZERO);
+        assert!(
+            q.x >= -0.15 - 1e-3 && q.x <= -0.15 + 1e-5 && min_d >= 0.15 - 1e-5,
+            "snap_to_surface=false must advance to near side without crossing: end={q:?} min_d={min_d}"
+        );
+    }
+
+    // 8. Already-overlapping start escapes cleanly without freezing.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let post = s.world.spawn();
+        s.world.insert(post, Transform::default());
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        let start = p(-0.08, 0.0);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, 15.0).with_target(p(18.0, 0.0));
+        agent.velocity = p(15.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let dist = ((q.x as f64) * (q.x as f64) + (q.z as f64) * (q.z as f64)).sqrt();
+        assert!(
+            dist >= 0.15 - 1e-4,
+            "already-overlapping start must escape cleanly out of post: end={q:?} dist={dist}"
+        );
+    }
+
+    // 9. Wall-slide second leg into a post flush with a boundary wall stays on the near side.
+    {
+        let corridor = NavMesh::from_polys(
+            vec![p(-5.0, -5.0), p(-5.0, 0.0), p(5.0, 0.0), p(5.0, -5.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(corridor);
+        let post = s.world.spawn();
+        s.world
+            .insert(post, Transform::from_translation(p(0.25, 0.0)));
+        let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+        obstacle.blocks_path = false;
+        s.world.insert(post, obstacle);
+        let e = s.world.spawn();
+        s.world
+            .insert(e, Transform::from_translation(p(-0.15, -0.05)));
+        let mut agent = NavAgent::new(0.1, 20.0).with_target(p(4.0, 0.0));
+        agent.velocity = p(18.0, 6.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let wall_post_fp = ObstacleFootprint::from_pose(
+            p(0.25, 0.0),
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.05, 1.0, 0.05),
+            false,
+        );
+        assert!(
+            q.x >= 0.09 && q.x <= 0.10 + 1e-4 && q.z >= -1e-3 && q.z <= 0.0,
+            "wall-slide second leg must slide to near rim without crossing post at x=0.25: end={q:?}"
+        );
+        assert!(wall_post_fp.push_out_xz(q, 0.1).is_none());
+    }
+
+    // 10. Step 6 peer-separation push cannot shove a clear agent across a thin post.
+    //     Five stationary peers start strictly clear of the post in Step 5 (`dist >= 1.06 > 1.05`)
+    //     and sum to `corr[a].x >= +0.349` in Step 6 pass 1 (verified by the no-post control
+    //     landing strictly on the far side `x > 0.35 > 0.30`), so Step 6's swept clamp fires
+    //     non-vacuously to keep `a` on the near side `x <= 0.10`.
+    {
+        let run_step6_push = |with_post: bool| -> Vec3 {
+            let mut s = default_sim(&app);
+            s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+            if with_post {
+                let post = s.world.spawn();
+                s.world
+                    .insert(post, Transform::from_translation(p(0.20, 0.0)));
+                let mut obstacle = NavObstacle::cylinder(0.05, 1.0);
+                obstacle.blocks_path = false;
+                s.world.insert(post, obstacle);
+            }
+
+            let a = s.world.spawn();
+            s.world.insert(a, Transform::from_translation(p(0.05, 0.0)));
+            s.world.insert(a, NavAgent::new(0.05, 0.0));
+
+            for z in [-0.02_f32, -0.01, 0.0, 0.01, 0.02] {
+                let b = s.world.spawn();
+                s.world.insert(b, Transform::from_translation(p(-0.86, z)));
+                s.world.insert(b, NavAgent::new(1.0, 0.0));
+            }
+
+            s.step().unwrap();
+            s.world.column::<Transform>().get(a).unwrap().translation
+        };
+
+        let qa_no_post = run_step6_push(false);
+        assert!(
+            qa_no_post.x > 0.35,
+            "Step 6 control without post must push agent strictly past the post's far rim (> 0.30): qa_no_post={qa_no_post:?}"
+        );
+        let qa_with_post = run_step6_push(true);
+        let min_d = min_seg_dist_xz(p(0.05, 0.0), qa_with_post, p(0.20, 0.0));
+        assert!(
+            qa_with_post.x >= 0.09 && qa_with_post.x <= 0.10 + 1e-4 && min_d >= 0.10 - 1e-4,
+            "Step 6 peer separation must stop at near rim of post at x=0.20 without freezing or crossing: qa_with_post={qa_with_post:?} min_d={min_d}"
+        );
+    }
+
+    // 11. Sloped ramp ascending vertically through `y_lo = -1.5` underneath a local cuboid
+    //     (`NavObstacle::cuboid(0.5, 1.0, 0.5)`, `blocks_path = false`) stops cleanly below
+    //     `y_lo` instead of slicing across the core midline and popping out the `+X` face.
+    {
+        let ramp_under = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, -1.98, -5.0),
+                Vec3::new(-5.0, -1.98, 5.0),
+                Vec3::new(5.0, -0.98, 5.0),
+                Vec3::new(5.0, -0.98, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(ramp_under);
+        let box_e = s.world.spawn();
+        s.world.insert(box_e, Transform::default());
+        let mut obstacle = NavObstacle::cuboid(0.5, 1.0, 0.5);
+        obstacle.blocks_path = false;
+        s.world.insert(box_e, obstacle);
+        let e = s.world.spawn();
+        let start = Vec3::new(-0.40, -1.52, 0.45);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.1, 28.5).with_target(Vec3::new(4.0, -1.08, 0.45));
+        agent.velocity = Vec3::new(28.5, 0.0, 0.0);
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let box_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.5, 1.0, 0.5),
+            false,
+        );
+        assert!(
+            q.y < -1.5 && q.x > -0.40 && q.x < -0.15,
+            "30 Hz sloped-ramp y_lo cuboid entry must advance to and clamp below y_lo=-1.5: q={q:?}"
+        );
+        assert!(box_fp.push_out_xz(q, 0.1).is_none());
+        assert!(box_fp.blocked_interval_on_segment(start, q, 0.1).is_none());
+
+        // 11b. Same cuboid entered along `-Z` from outside the solid core (`start.z = 0.55 > 0.50`,
+        //      `y = -1.535 < -1.50`): advances monotonically up the ramp to `y_lo = -1.50`
+        //      without plunging into the core or bouncing backward behind `start`.
+        let ramp_neg_z = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, -0.98, -5.0),
+                Vec3::new(-5.0, -1.98, 5.0),
+                Vec3::new(5.0, -1.98, 5.0),
+                Vec3::new(5.0, -0.98, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s2 = default_sim(&app);
+        s2.world.opaque_mut::<NavMesh>().replace(ramp_neg_z);
+        let box_e2 = s2.world.spawn();
+        s2.world.insert(box_e2, Transform::default());
+        let mut obs2 = NavObstacle::cuboid(0.5, 1.0, 0.5);
+        obs2.blocks_path = false;
+        s2.world.insert(box_e2, obs2);
+        let e2 = s2.world.spawn();
+        let start2 = Vec3::new(0.0, -1.535, 0.55);
+        s2.world.insert(e2, Transform::from_translation(start2));
+        let mut ag2 = NavAgent::new(0.1, 16.2).with_target(Vec3::new(0.0, -0.98, -5.0));
+        ag2.velocity = Vec3::new(0.0, 0.0, -16.2);
+        s2.world.insert(e2, ag2);
+
+        s2.step().unwrap();
+        let q2 = s2.world.column::<Transform>().get(e2).unwrap().translation;
+        assert!(
+            q2.y < -1.5 && q2.z < start2.z && q2.z >= 0.19,
+            "30 Hz outside-core -Z ramp y_lo entry must advance monotonically to y_lo without bouncing backward: q2={q2:?}"
+        );
+        assert!(box_fp.push_out_xz(q2, 0.1).is_none());
+        assert!(
+            box_fp
+                .blocked_interval_on_segment(start2, q2, 0.1)
+                .is_none()
+        );
+
+        // 11c. Descending sloped ramp entering `y_hi = +1.50` from above (`y = +1.52 -> +1.425`):
+        //      must advance down the ramp and clamp strictly above `y_hi = +1.50`.
+        let ramp_desc = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, 1.98, -5.0),
+                Vec3::new(-5.0, 1.98, 5.0),
+                Vec3::new(5.0, 0.98, 5.0),
+                Vec3::new(5.0, 0.98, -5.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        let mut s3 = default_sim(&app);
+        s3.world.opaque_mut::<NavMesh>().replace(ramp_desc);
+        let box_e3 = s3.world.spawn();
+        s3.world.insert(box_e3, Transform::default());
+        let mut obs3 = NavObstacle::cuboid(0.5, 1.0, 0.5);
+        obs3.blocks_path = false;
+        s3.world.insert(box_e3, obs3);
+        let e3 = s3.world.spawn();
+        let start3 = Vec3::new(-0.40, 1.52, 0.45);
+        s3.world.insert(e3, Transform::from_translation(start3));
+        let mut ag3 = NavAgent::new(0.1, 28.5).with_target(Vec3::new(4.5, 1.03, 0.45));
+        ag3.velocity = Vec3::new(28.5, 0.0, 0.0);
+        s3.world.insert(e3, ag3);
+
+        s3.step().unwrap();
+        let q3 = s3.world.column::<Transform>().get(e3).unwrap().translation;
+        assert!(
+            q3.y > 1.5 && q3.x > start3.x && q3.x < -0.15,
+            "30 Hz descending sloped-ramp y_hi entry must advance to and clamp above y_hi=+1.5: q3={q3:?}"
+        );
+        assert!(box_fp.push_out_xz(q3, 0.1).is_none());
+        assert!(
+            box_fp
+                .blocked_interval_on_segment(start3, q3, 0.1)
+                .is_none()
+        );
+
+        // 11d. 2-poly ramp-to-flat-deck knee at exact `y == y_lo = -1.50` in 30 Hz `step_nav`:
+        //      agent climbs ramp (`poly 0`) onto horizontal deck (`poly 1`) inside cylinder XZ
+        //      and clamps right below the knee (`y < -1.50`) without rewinding far behind start.
+        let ramp_to_flat = NavMesh::from_polys(
+            vec![
+                Vec3::new(-5.0, -2.0, -2.0),
+                Vec3::new(-5.0, -2.0, 2.0),
+                Vec3::new(-0.40, -1.50, 2.0),
+                Vec3::new(-0.40, -1.50, -2.0),
+                Vec3::new(5.0, -1.50, 2.0),
+                Vec3::new(5.0, -1.50, -2.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]),
+                PolyInput::new(vec![3, 2, 4, 5]),
+            ],
+        )
+        .unwrap();
+        let mut s4 = default_sim(&app);
+        s4.world.opaque_mut::<NavMesh>().replace(ramp_to_flat);
+        let cyl_e4 = s4.world.spawn();
+        s4.world.insert(cyl_e4, Transform::default());
+        let mut obs4 = NavObstacle::cylinder(0.5, 1.0);
+        obs4.blocks_path = false;
+        s4.world.insert(cyl_e4, obs4);
+        let e4 = s4.world.spawn();
+        let start4 = Vec3::new(-0.86, -1.55, 0.40);
+        s4.world.insert(e4, Transform::from_translation(start4));
+        let mut ag4 = NavAgent::new(0.1, 16.0).with_target(Vec3::new(4.0, -1.50, 0.40));
+        ag4.velocity = Vec3::new(15.0, 0.0, 0.0);
+        s4.world.insert(e4, ag4);
+
+        s4.step().unwrap();
+        let q4 = s4.world.column::<Transform>().get(e4).unwrap().translation;
+        let cyl_fp4 = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            false,
+        );
+        assert!(
+            q4.y < -1.5 && q4.x > -0.50 && q4.x <= -0.40,
+            "30 Hz 2-poly ramp-to-flat-deck knee must advance close to knee and clamp below y_lo=-1.5: q4={q4:?}"
+        );
+        assert!(cyl_fp4.push_out_xz(q4, 0.1).is_none());
+        assert!(
+            cyl_fp4
+                .blocked_interval_on_segment(start4, q4, 0.1)
+                .is_none()
+        );
+    }
+
+    // 12. 30 Hz single-leg `wide_box` rounded corner-cap entry (`r = 0.125`, `a = (5.125, 0.51)`,
+    //     approaching ~85.4° predominantly from `+X`) must clamp on the `+X` near side instead of
+    //     entering the solid core across `+Z` and ejecting out the perpendicular `+Z` face.
+    {
+        let mut s = default_sim(&app);
+        s.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let box_e = s.world.spawn();
+        s.world.insert(box_e, Transform::default());
+        let mut obs = NavObstacle::cuboid(5.0, 1.0, 0.5);
+        obs.blocks_path = false;
+        s.world.insert(box_e, obs);
+        let e = s.world.spawn();
+        let start = p(5.125, 0.51);
+        let target = p(4.125, 0.49);
+        s.world.insert(e, Transform::from_translation(start));
+        let mut agent = NavAgent::new(0.125, 31.0).with_target(target);
+        agent.velocity = (target - start) * 30.0;
+        s.world.insert(e, agent);
+
+        s.step().unwrap();
+        let q = s.world.column::<Transform>().get(e).unwrap().translation;
+        let wide_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            scrim_math::glam::Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(5.0, 1.0, 0.5),
+            false,
+        );
+        assert!(
+            q.x >= 5.12 && q.x <= start.x + 1e-5 && q.z < 0.55,
+            "30 Hz wide_box corner-cap +X entry must clamp on near +X side without ejecting out +Z or backing behind start: q={q:?}"
+        );
+        assert!(wide_fp.push_out_xz(q, 0.125).is_none());
+        assert!(
+            wide_fp
+                .blocked_interval_on_segment(start, q, 0.125)
+                .is_none()
+        );
+
+        // 12b. Non-core corner-cap wrap onto perpendicular `+Z` face (`target.z = 0.505 > hz`,
+        //      `max_speed = 95.0`): `dot ≈ 0.08 < 0.5` clamps on the near `+X` side instead of
+        //      sliding `~3.1 m` past `x = 5.0` and ejecting out `+Z`.
+        let mut s2 = default_sim(&app);
+        s2.world.opaque_mut::<NavMesh>().replace(quad(20.0));
+        let box_e2 = s2.world.spawn();
+        s2.world.insert(box_e2, Transform::default());
+        let mut obs2 = NavObstacle::cuboid(5.0, 1.0, 0.5);
+        obs2.blocks_path = false;
+        s2.world.insert(box_e2, obs2);
+        let e2 = s2.world.spawn();
+        let target2 = p(2.0, 0.505);
+        s2.world.insert(e2, Transform::from_translation(start));
+        let mut agent2 = NavAgent::new(0.125, 95.0).with_target(target2);
+        agent2.velocity = (target2 - start) * 30.0;
+        s2.world.insert(e2, agent2);
+
+        s2.step().unwrap();
+        let q2 = s2.world.column::<Transform>().get(e2).unwrap().translation;
+        assert!(
+            q2.x >= 5.12 && q2.x <= start.x + 1e-5 && q2.z < 0.55,
+            "30 Hz wide_box non-core corner-cap wrap must clamp on near +X side without backing behind start: q2={q2:?}"
+        );
+        assert!(wide_fp.push_out_xz(q2, 0.125).is_none());
+        assert!(
+            wide_fp
+                .blocked_interval_on_segment(start, q2, 0.125)
+                .is_none()
+        );
+    }
+}

@@ -15,9 +15,9 @@ use scrim_math::hash::Fnv1a64;
 use crate::mesh::{NavMesh, NavPoint, try_normalize_xz, vec3_len_sq};
 use crate::nav_err;
 use crate::query::{
-    ObstacleFootprint, PathQuery, PathStatus, clamp_xz_length, dist_sq_xz,
-    find_path_with_diagnostics, move_along_surface, nearest_point, raycast_nav,
-    raycast_nav_checked, segments_intersect_xz_exact,
+    ObstacleFootprint, PathQuery, PathStatus, SurfaceLeg, clamp_xz_length, dist_sq_xz,
+    find_path_with_diagnostics, move_along_surface, move_along_surface_traced, nearest_point,
+    raycast_nav, raycast_nav_checked, segments_intersect_xz_exact,
 };
 use crate::trace::{NavUnreachableSample, NavUnreachableTrace};
 use crate::types::{
@@ -2881,6 +2881,554 @@ fn try_multi_obstacle_escape(
     }
 
     Ok(None)
+}
+
+/// Classifies whether `legs[k_enter..]` (entering `obs` at `(k_enter, t0_enter)`) crosses
+/// `obs` rather than performing a benign shallow near-side/same-face slide.
+///
+/// Treats the step as a crossing when it exits `obs` after entry, enters on a stepped riser,
+/// enters vertically across `y_lo`/`y_hi` into the exact-`Exp` open XZ footprint, crosses a
+/// cylinder's far half-space, crosses a box's opposite face, deflects `> 60°` (`dot < 0.5`)
+/// between entry and exit outward normals (catching near-`90°` flat-face and corner-cap wraps
+/// onto perpendicular faces), enters the solid box core `[-hx, hx] × [-hz, hz]` through one
+/// face and exits/pushes out through a mismatched face (`dot < 0.7`), or cuts past the
+/// dominant entry-normal box core midline; shallow same-face slides and exterior non-core cap
+/// slides within `60°` of the entry normal that do not cross opposite faces remain allowed.
+fn surface_legs_cross_obstacle(
+    obs: &ObstacleFootprint,
+    legs: &[SurfaceLeg],
+    k_enter: usize,
+    t0_enter: f32,
+    exited_after_entry: bool,
+    moved_pos: Vec3,
+    radius: f32,
+) -> bool {
+    if exited_after_entry || legs[k_enter].is_riser {
+        return true;
+    }
+    let leg = legs[k_enter];
+    let y_lo = obs.min_y as f64 - 0.5;
+    let y_hi = obs.max_y as f64 + 0.5;
+    let ay = leg.a.y as f64;
+    let by = leg.b.y as f64;
+    let dy = by - ay;
+    let y_entry = if dy == 0.0 && (ay == y_lo || ay == y_hi) {
+        Some((leg.a.x as f64, leg.a.z as f64))
+    } else if dy > 0.0 && ay <= y_lo && by > y_lo {
+        let (_, yx, yz) = crate::query::clip_y_plane(
+            [leg.a.x as f64, leg.a.z as f64],
+            [leg.b.x as f64, leg.b.z as f64],
+            y_lo - ay,
+            by - y_lo,
+            dy,
+        );
+        Some((yx, yz))
+    } else if dy < 0.0 && ay >= y_hi && by < y_hi {
+        let (_, yx, yz) = crate::query::clip_y_plane(
+            [leg.a.x as f64, leg.a.z as f64],
+            [leg.b.x as f64, leg.b.z as f64],
+            ay - y_hi,
+            y_hi - by,
+            -dy,
+        );
+        Some((yx, yz))
+    } else {
+        None
+    };
+    if y_entry.is_some_and(|(yx, yz)| obs.contains_open_xz_f64(yx, yz, radius as f64)) {
+        return true;
+    }
+
+    let t0 = t0_enter as f64;
+    let ex = leg.a.x as f64 + (leg.b.x as f64 - leg.a.x as f64) * t0;
+    let ez = leg.a.z as f64 + (leg.b.z as f64 - leg.a.z as f64) * t0;
+    match obs.kind {
+        ObstacleShape::Cylinder => {
+            let cx = obs.center.x as f64;
+            let cz = obs.center.z as f64;
+            let is_far_cyl = |pt: Vec3| -> bool {
+                if let Some([nx, nz]) = obs.outward_normal_xz_f64(ex, ez) {
+                    let ox = pt.x as f64 - cx;
+                    let oz = pt.z as f64 - cz;
+                    nx * ox + nz * oz <= 0.0
+                } else {
+                    true
+                }
+            };
+            is_far_cyl(moved_pos) || legs[k_enter..].iter().any(|l| is_far_cyl(l.b))
+        }
+        ObstacleShape::Box => {
+            let ux_raw = obs.axis_x.x as f64;
+            let uz_raw = obs.axis_x.z as f64;
+            let wx_raw = obs.axis_z.x as f64;
+            let wz_raw = obs.axis_z.z as f64;
+            let u_len = (ux_raw * ux_raw + uz_raw * uz_raw).sqrt();
+            let w_len = (wx_raw * wx_raw + wz_raw * wz_raw).sqrt();
+            if !u_len.is_finite() || !w_len.is_finite() || u_len <= 1e-12 || w_len <= 1e-12 {
+                return true;
+            }
+            let hx = obs.half_extents.x as f64;
+            let hz = obs.half_extents.z as f64;
+            let r_f64 = dmath::max_f64(radius as f64, 0.0);
+            let cx = obs.center.x as f64;
+            let cz = obs.center.z as f64;
+            let (ux, uz) = (ux_raw / u_len, uz_raw / u_len);
+            let (wx, wz) = (wx_raw / w_len, wz_raw / w_len);
+
+            // Check actual solid-core `[-hx, hx] × [-hz, hz]` face entry/exit along every
+            // post-entry leg clipped to `[y_lo, y_hi]` in `f64` (independent of `t0_enter`
+            // 1-ULP rounding and corner-cap Voronoi classification).
+            const FACE_NEG_X: u8 = 1;
+            const FACE_POS_X: u8 = 2;
+            const FACE_NEG_Z: u8 = 4;
+            const FACE_POS_Z: u8 = 8;
+            let clip_core = |ax: f64, az: f64, bx: f64, bz: f64| -> Option<(f64, u8, u8)> {
+                let mut s0 = 0.0_f64;
+                let mut s1 = 1.0_f64;
+                let mut em = 0u8;
+                let mut xm = 0u8;
+                let dx = bx - ax;
+                if dx == 0.0 {
+                    if ax < -hx || ax > hx {
+                        return None;
+                    }
+                } else {
+                    let (lo, hi, lb, hb) = if dx > 0.0 {
+                        ((-hx - ax) / dx, (hx - ax) / dx, FACE_NEG_X, FACE_POS_X)
+                    } else {
+                        ((hx - ax) / dx, (-hx - ax) / dx, FACE_POS_X, FACE_NEG_X)
+                    };
+                    if lo > s0 {
+                        s0 = lo;
+                        em = lb;
+                    } else if lo == s0 && lo > 0.0 {
+                        em |= lb;
+                    }
+                    if hi < s1 {
+                        s1 = hi;
+                        xm = hb;
+                    } else if hi == s1 && hi < 1.0 {
+                        xm |= hb;
+                    }
+                }
+                let dz = bz - az;
+                if dz == 0.0 {
+                    if az < -hz || az > hz {
+                        return None;
+                    }
+                } else {
+                    let (lo, hi, lb, hb) = if dz > 0.0 {
+                        ((-hz - az) / dz, (hz - az) / dz, FACE_NEG_Z, FACE_POS_Z)
+                    } else {
+                        ((hz - az) / dz, (-hz - az) / dz, FACE_POS_Z, FACE_NEG_Z)
+                    };
+                    if lo > s0 {
+                        s0 = lo;
+                        em = lb;
+                    } else if lo == s0 && lo > 0.0 {
+                        em |= lb;
+                    }
+                    if hi < s1 {
+                        s1 = hi;
+                        xm = hb;
+                    } else if hi == s1 && hi < 1.0 {
+                        xm |= hb;
+                    }
+                }
+                if s0 > s1 || (s0 == s1 && hx > 0.0 && hz > 0.0) {
+                    return None;
+                }
+                if s0 == 0.0 && em == 0 {
+                    if ax == -hx {
+                        em |= FACE_NEG_X;
+                    }
+                    if ax == hx {
+                        em |= FACE_POS_X;
+                    }
+                    if az == -hz {
+                        em |= FACE_NEG_Z;
+                    }
+                    if az == hz {
+                        em |= FACE_POS_Z;
+                    }
+                }
+                Some((s0, em, xm))
+            };
+
+            let mut first_core_mask = 0u8;
+            let mut first_core_leg: Option<usize> = None;
+            for (rel_k, l) in legs[k_enter..].iter().enumerate() {
+                if !l.a.is_finite() || !l.b.is_finite() {
+                    return true;
+                }
+                let Some((_, sax, saz, _, sbx, sbz, _)) =
+                    crate::query::clip_segment_y_band(l.a, l.b, y_lo, y_hi)
+                else {
+                    continue;
+                };
+                let aox = sax - cx;
+                let aoz = saz - cz;
+                let box_x = sbx - cx;
+                let box_z = sbz - cz;
+                let ax = aox * ux_raw + aoz * uz_raw;
+                let az = aox * wx_raw + aoz * wz_raw;
+                let bx = box_x * ux_raw + box_z * uz_raw;
+                let bz = box_x * wx_raw + box_z * wz_raw;
+                if let Some((s0, em, xm)) = clip_core(ax, az, bx, bz) {
+                    if first_core_mask == 0 {
+                        if em == 0 {
+                            // First solid-core leg started strictly inside the XZ core
+                            // (e.g. vertical ramp entry or `r == 0` exact-face 1-ULP rounding).
+                            return true;
+                        }
+                        first_core_mask = em;
+                        first_core_leg = Some(k_enter + rel_k);
+                    } else if s0 > 0.0 && (em & !first_core_mask) != 0 {
+                        return true;
+                    }
+                    if (xm & !first_core_mask) != 0 {
+                        return true;
+                    }
+                }
+            }
+
+            let eox = ex - cx;
+            let eoz = ez - cz;
+            let raw_enter_x = eox * ux_raw + eoz * uz_raw;
+            let raw_enter_z = eox * wx_raw + eoz * wz_raw;
+            let inflated_cap_entry =
+                r_f64 > 0.0 && (raw_enter_x.abs() > hx || raw_enter_z.abs() > hz);
+            let corner_r0_normal = if !inflated_cap_entry && first_core_mask.count_ones() > 1 {
+                let unit_rev = |a: Vec3, b: Vec3| -> Option<[f64; 2]> {
+                    let rx = a.x as f64 - b.x as f64;
+                    let rz = a.z as f64 - b.z as f64;
+                    let rlen = (rx * rx + rz * rz).sqrt();
+                    (rlen > 1e-12).then_some([rx / rlen, rz / rlen])
+                };
+                // Walk backward over contiguous zero-XZ legs (e.g. vertical risers or
+                // zero-length vertex-kiss legs) to recover the true incoming approach normal.
+                let prev_normal = if t0_enter == 0.0 {
+                    let mut found = None;
+                    let mut k = k_enter;
+                    while k > 0 && legs[k - 1].b == legs[k].a {
+                        k -= 1;
+                        if let Some(n) = unit_rev(legs[k].a, legs[k].b) {
+                            found = Some(n);
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    None
+                };
+                prev_normal.or_else(|| unit_rev(leg.a, leg.b))
+            } else {
+                None
+            };
+            if let Some(core_k) = first_core_leg {
+                // Whenever the inflated entry lies outside the core (`r > 0`) or the core entry
+                // hits an exact corner (`first_core_mask` sets both orthogonal faces), require
+                // agreement (`>= 0.7`) with the actual outward entry normal so an approach
+                // predominantly from one face cannot wrap a rounded corner cap or tunnel through
+                // the corner and eject out the perpendicular face.
+                let check_entry_normal = inflated_cap_entry || first_core_mask.count_ones() > 1;
+                let entry_normal = if inflated_cap_entry {
+                    obs.outward_normal_xz_f64(ex, ez)
+                } else {
+                    corner_r0_normal
+                };
+                let core_face_mismatch = |pt: Vec3| -> bool {
+                    match obs.outward_normal_xz_f64(pt.x as f64, pt.z as f64) {
+                        Some([nx_end, nz_end]) => {
+                            if check_entry_normal {
+                                let Some([nx_in, nz_in]) = entry_normal else {
+                                    return true;
+                                };
+                                if nx_in * nx_end + nz_in * nz_end < 0.7 {
+                                    return true;
+                                }
+                            }
+                            let du = nx_end * ux + nz_end * uz;
+                            let dw = nx_end * wx + nz_end * wz;
+                            let mut best_dot = -2.0_f64;
+                            if (first_core_mask & FACE_NEG_X) != 0 {
+                                best_dot = dmath::max_f64(best_dot, -du);
+                            }
+                            if (first_core_mask & FACE_POS_X) != 0 {
+                                best_dot = dmath::max_f64(best_dot, du);
+                            }
+                            if (first_core_mask & FACE_NEG_Z) != 0 {
+                                best_dot = dmath::max_f64(best_dot, -dw);
+                            }
+                            if (first_core_mask & FACE_POS_Z) != 0 {
+                                best_dot = dmath::max_f64(best_dot, dw);
+                            }
+                            best_dot < 0.7
+                        }
+                        None => true,
+                    }
+                };
+                if core_face_mismatch(moved_pos)
+                    || legs[core_k..].iter().any(|l| core_face_mismatch(l.b))
+                {
+                    return true;
+                }
+            }
+
+            let is_far_box = |pt: Vec3| -> bool {
+                let ox = pt.x as f64 - cx;
+                let oz = pt.z as f64 - cz;
+                if ox == 0.0 && oz == 0.0 {
+                    return true;
+                }
+                let Some([nx_enter, nz_enter]) =
+                    corner_r0_normal.or_else(|| obs.outward_normal_xz_f64(ex, ez))
+                else {
+                    return true;
+                };
+                let Some([nx_end, nz_end]) = obs.outward_normal_xz_f64(pt.x as f64, pt.z as f64)
+                else {
+                    return true;
+                };
+                let dot = nx_enter * nx_end + nz_enter * nz_end;
+                if dot < 0.5 {
+                    return true;
+                }
+                let raw_end_x = ox * ux_raw + oz * uz_raw;
+                let raw_end_z = ox * wx_raw + oz * wz_raw;
+                let in_core = raw_end_x.abs() <= hx && raw_end_z.abs() <= hz;
+                let crossed_opposite_face = (raw_enter_x <= -hx && raw_end_x > hx)
+                    || (raw_enter_x >= hx && raw_end_x < -hx)
+                    || (raw_enter_z <= -hz && raw_end_z > hz)
+                    || (raw_enter_z >= hz && raw_end_z < -hz);
+                if crossed_opposite_face || (in_core && inflated_cap_entry && dot < 0.7) {
+                    true
+                } else if !in_core {
+                    false
+                } else {
+                    let nl_x = nx_enter * ux + nz_enter * uz;
+                    let nl_z = nx_enter * wx + nz_enter * wz;
+                    let l_end_x = ox * ux + oz * uz;
+                    let l_end_z = ox * wx + oz * wz;
+                    if nl_x.abs() > nl_z.abs() + 1e-9 {
+                        nl_x * l_end_x <= 0.0
+                    } else if nl_z.abs() > nl_x.abs() + 1e-9 {
+                        nl_z * l_end_z <= 0.0
+                    } else {
+                        nl_x * l_end_x <= 0.0 || nl_z * l_end_z <= 0.0
+                    }
+                }
+            };
+            is_far_box(moved_pos) || legs[k_enter..].iter().any(|l| is_far_box(l.b))
+        }
+    }
+}
+
+/// Prevents an integrated step from tunneling from a clear start through the interior
+/// of any stationary local obstacle (to the clear far side, far rim, far half-space,
+/// `> 60°` normal-deflected face/cap wrap, mismatched solid-core face, dominant
+/// entry-normal box core midline, or vertical Y-band interior — up to `move_along_surface_traced`'s
+/// `<= 1e-4 m` wall-pullback chord offset near boundary walls), while leaving genuine
+/// tangents, different vertical decks, already-overlapping starts, and shallow
+/// near-side/same-face slides completely unchanged.
+fn clamp_surface_legs_by_obstacles(
+    mesh: &NavMesh,
+    legs: &[SurfaceLeg],
+    moved_pos: Vec3,
+    moved_np: Option<NavPoint>,
+    radius: f32,
+    candidates: &Obstacles<'_>,
+    snap_to_surface: bool,
+) -> (Vec3, Option<NavPoint>) {
+    if legs.is_empty() || candidates.is_empty() {
+        return (moved_pos, moved_np);
+    }
+    let start_ref = legs[0].a;
+    let mut min_x = start_ref.x;
+    let mut max_x = start_ref.x;
+    let mut min_z = start_ref.z;
+    let mut max_z = start_ref.z;
+    let mut all_finite = start_ref.is_finite();
+    for leg in legs {
+        if !leg.a.is_finite() || !leg.b.is_finite() {
+            all_finite = false;
+            break;
+        }
+        min_x = dmath::min(min_x, dmath::min(leg.a.x, leg.b.x));
+        max_x = dmath::max(max_x, dmath::max(leg.a.x, leg.b.x));
+        min_z = dmath::min(min_z, dmath::min(leg.a.z, leg.b.z));
+        max_z = dmath::max(max_z, dmath::max(leg.a.z, leg.b.z));
+    }
+    let (bb_min, bb_max) = if all_finite {
+        (Vec3::new(min_x, 0.0, min_z), Vec3::new(max_x, 0.0, max_z))
+    } else {
+        (Vec3::splat(f32::NAN), Vec3::splat(f32::NAN))
+    };
+
+    let mut best: Option<(usize, f32)> = None;
+    let mut crossed: Vec<ObstacleFootprint> = Vec::new();
+
+    candidates.visit_segment(bb_min, bb_max, radius, |obs| {
+        // Never freeze an already-overlapping start; let `push_out_obstacles_on_surface` escape it.
+        if obs.push_out_xz(start_ref, radius).is_some() {
+            return;
+        }
+        let mut first_entry: Option<(usize, f32)> = None;
+        let mut exited_after_entry = false;
+        for (k, leg) in legs.iter().enumerate() {
+            if first_entry.is_none() {
+                if let Some((t0, t1)) = obs.blocked_interval_on_segment(leg.a, leg.b, radius) {
+                    first_entry = Some((k, t0));
+                    if t1 < 1.0 || obs.push_out_xz(leg.b, radius).is_none() {
+                        exited_after_entry = true;
+                        break;
+                    }
+                }
+            } else if obs.push_out_xz(leg.b, radius).is_none() {
+                exited_after_entry = true;
+                break;
+            }
+        }
+        let Some((k_enter, t0_enter)) = first_entry else {
+            return;
+        };
+        if !surface_legs_cross_obstacle(
+            obs,
+            legs,
+            k_enter,
+            t0_enter,
+            exited_after_entry,
+            moved_pos,
+            radius,
+        ) {
+            return;
+        }
+        crossed.push(*obs);
+        let better = match best {
+            None => true,
+            Some((bk, bt)) => k_enter < bk || (k_enter == bk && t0_enter < bt),
+        };
+        if better {
+            best = Some((k_enter, t0_enter));
+        }
+    });
+
+    let Some((k_best, t0_best)) = best else {
+        return (moved_pos, moved_np);
+    };
+
+    let leg = legs[k_best];
+    let make_np = |pos: Vec3, poly: Option<u32>| -> Option<NavPoint> {
+        if snap_to_surface {
+            poly.map(|p| NavPoint {
+                pos,
+                poly: p,
+                dist_sq: 0.0,
+            })
+        } else {
+            None
+        }
+    };
+
+    let is_clear_of_crossed = |a: Vec3, cand: Vec3| -> bool {
+        crossed.iter().all(|obs| {
+            obs.push_out_xz(cand, radius).is_none()
+                && obs.blocked_interval_on_segment(a, cand, radius).is_none()
+        })
+    };
+
+    let canon_vec3 = |v: Vec3| {
+        Vec3::new(
+            canon_zero_f32(v.x),
+            canon_zero_f32(v.y),
+            canon_zero_f32(v.z),
+        )
+    };
+
+    let snap_on_poly = |poly: Option<u32>, raw: Vec3| -> Vec3 {
+        let clamped = if snap_to_surface
+            && !mesh.is_empty()
+            && let Some(p) = poly
+        {
+            clamp_nav_pos(mesh.closest_point_on_poly(p, raw).0)
+        } else {
+            clamp_nav_pos(raw)
+        };
+        canon_vec3(clamped)
+    };
+
+    let safe_start = || -> (Vec3, Option<NavPoint>) {
+        let snapped = snap_on_poly(legs[0].poly, start_ref);
+        if is_clear_of_crossed(start_ref, snapped) {
+            (snapped, make_np(snapped, legs[0].poly))
+        } else {
+            (canon_vec3(clamp_nav_pos(start_ref)), None)
+        }
+    };
+
+    if leg.is_riser {
+        // Vertical stepped riser: stop cleanly on the pre-riser surface point.
+        let pos = snap_on_poly(leg.poly, leg.a);
+        if is_clear_of_crossed(leg.a, pos) {
+            return (pos, make_np(pos, leg.poly));
+        }
+        return safe_start();
+    }
+
+    let backoff_on_leg =
+        |target_leg: SurfaceLeg, start_t: f64| -> Option<(Vec3, Option<NavPoint>)> {
+            let mut t_cand = dmath::clamp_f64(start_t, 0.0, 1.0);
+            for step in 0..25u32 {
+                let px = (target_leg.a.x as f64
+                    + (target_leg.b.x as f64 - target_leg.a.x as f64) * t_cand)
+                    as f32;
+                let py = (target_leg.a.y as f64
+                    + (target_leg.b.y as f64 - target_leg.a.y as f64) * t_cand)
+                    as f32;
+                let pz = (target_leg.a.z as f64
+                    + (target_leg.b.z as f64 - target_leg.a.z as f64) * t_cand)
+                    as f32;
+                let raw = Vec3::new(canon_zero_f32(px), canon_zero_f32(py), canon_zero_f32(pz));
+                let cand = snap_on_poly(target_leg.poly, raw);
+                if is_clear_of_crossed(target_leg.a, cand) {
+                    return Some((cand, make_np(cand, target_leg.poly)));
+                }
+                if t_cand == 0.0 {
+                    break;
+                }
+                // Exponentially back off toward `target_leg.a` (from 1e-7 across the full `[0, 1]`
+                // range) so 1-ULP `f32` or `closest_point_on_poly` drift never leaves `cand` inside
+                // any crossed obstacle.
+                let back = if step >= 23 {
+                    t_cand
+                } else {
+                    dmath::max_f64(1e-7, (1u64 << step) as f64 * 1e-7)
+                };
+                t_cand = dmath::max_f64(0.0, t_cand - back);
+            }
+            None
+        };
+
+    if let Some(hit) = backoff_on_leg(leg, t0_best as f64) {
+        return hit;
+    }
+
+    // When `leg` entered at exact `t0 == 0.0` (e.g. a ramp-to-flat-deck knee at `y == y_lo`),
+    // back off smoothly from `t = 1.0` along the preceding non-riser leg before falling back
+    // all the way to `start_ref`.
+    if k_best > 0 && t0_best == 0.0 {
+        let prev = legs[k_best - 1];
+        if !prev.is_riser
+            && prev.b == leg.a
+            && let Some(hit) = backoff_on_leg(prev, 1.0)
+        {
+            return hit;
+        }
+    }
+
+    // `t_cand == 0.0` (`leg.a`) was already tested on the final backoff step; fall back to
+    // `start_ref` (guaranteed clear of all crossed obstacles).
+    safe_start()
 }
 
 /// Resolves residual dynamic-obstacle penetration in up to 3 passes strictly along the
@@ -5971,6 +6519,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     }
 
     // 5. Acceleration-clamped velocity update and optional surface-clamped transform integration.
+    let mut surface_legs: Vec<SurfaceLeg> = Vec::new();
     for (i, aw) in agents.iter_mut().enumerate() {
         let target_v = if matches!(
             aw.agent.status,
@@ -6030,6 +6579,8 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     exact_micro_snap = Some((last_wp, target, v_tol));
                 }
             }
+            let trace_obs = !candidates.is_empty();
+            surface_legs.clear();
             let (moved_pos, moved_np) = if cfg.snap_to_surface && !mesh.is_empty() {
                 if let Some(start_np) =
                     nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?
@@ -6062,20 +6613,78 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                 poly: start_np.poly,
                                 dist_sq: 0.0,
                             };
+                            if trace_obs && clamped != start_np.pos {
+                                surface_legs.push(SurfaceLeg {
+                                    poly: Some(start_np.poly),
+                                    a: start_np.pos,
+                                    b: clamped,
+                                    is_riser: false,
+                                });
+                            }
                             (np.pos, Some(np))
                         } else {
-                            let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                            let np = if trace_obs {
+                                move_along_surface_traced(
+                                    &mesh,
+                                    start_np,
+                                    proposed,
+                                    aw.agent.mask,
+                                    &mut surface_legs,
+                                )?
+                            } else {
+                                move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?
+                            };
                             (np.pos, Some(np))
                         }
                     } else {
-                        let np = move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?;
+                        let np = if trace_obs {
+                            move_along_surface_traced(
+                                &mesh,
+                                start_np,
+                                proposed,
+                                aw.agent.mask,
+                                &mut surface_legs,
+                            )?
+                        } else {
+                            move_along_surface(&mesh, start_np, proposed, aw.agent.mask)?
+                        };
                         (np.pos, Some(np))
                     }
                 } else {
+                    if trace_obs && proposed != aw.pos {
+                        surface_legs.push(SurfaceLeg {
+                            poly: None,
+                            a: aw.pos,
+                            b: proposed,
+                            is_riser: false,
+                        });
+                    }
                     (proposed, None)
                 }
             } else {
+                if trace_obs && proposed != aw.pos {
+                    surface_legs.push(SurfaceLeg {
+                        poly: None,
+                        a: aw.pos,
+                        b: proposed,
+                        is_riser: false,
+                    });
+                }
                 (proposed, None)
+            };
+
+            let (moved_pos, moved_np) = if trace_obs {
+                clamp_surface_legs_by_obstacles(
+                    &mesh,
+                    &surface_legs,
+                    moved_pos,
+                    moved_np,
+                    aw.agent.radius,
+                    &candidates,
+                    cfg.snap_to_surface,
+                )
+            } else {
+                (moved_pos, moved_np)
             };
 
             // Enforce dynamic-obstacle clearance strictly along the connected surface
@@ -6130,24 +6739,65 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
             if !any_overlap {
                 break;
             }
+            let trace_obs = !candidates.is_empty();
             for (i, aw) in agents.iter_mut().enumerate() {
                 if corr[i].x == 0.0 && corr[i].z == 0.0 {
                     continue;
                 }
                 let target_p = clamp_nav_pos(aw.pos + corr[i]);
+                surface_legs.clear();
                 let (next_p, next_np) = if cfg.snap_to_surface && !mesh.is_empty() {
                     let start_np = match aw.nav_point {
                         Some(np) => Some(np),
                         None => nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?,
                     };
                     if let Some(np) = start_np {
-                        let moved_np = move_along_surface(&mesh, np, target_p, aw.agent.mask)?;
+                        let moved_np = if trace_obs {
+                            move_along_surface_traced(
+                                &mesh,
+                                np,
+                                target_p,
+                                aw.agent.mask,
+                                &mut surface_legs,
+                            )?
+                        } else {
+                            move_along_surface(&mesh, np, target_p, aw.agent.mask)?
+                        };
                         (moved_np.pos, Some(moved_np))
                     } else {
+                        if trace_obs && target_p != aw.pos {
+                            surface_legs.push(SurfaceLeg {
+                                poly: None,
+                                a: aw.pos,
+                                b: target_p,
+                                is_riser: false,
+                            });
+                        }
                         (target_p, None)
                     }
                 } else {
+                    if trace_obs && target_p != aw.pos {
+                        surface_legs.push(SurfaceLeg {
+                            poly: None,
+                            a: aw.pos,
+                            b: target_p,
+                            is_riser: false,
+                        });
+                    }
                     (target_p, None)
+                };
+                let (next_p, next_np) = if trace_obs {
+                    clamp_surface_legs_by_obstacles(
+                        &mesh,
+                        &surface_legs,
+                        next_p,
+                        next_np,
+                        aw.agent.radius,
+                        &candidates,
+                        cfg.snap_to_surface,
+                    )
+                } else {
+                    (next_p, next_np)
                 };
                 let (final_p, final_np) = push_out_obstacles_on_surface(
                     &mesh,
@@ -14007,6 +14657,2138 @@ mod tests {
                 "11c geometry must enter suppress_retreat_halos=true diag_cand retreat, got suppress={} vel={:?}",
                 b.suppress_retreat_halos,
                 b.vel
+            );
+        }
+    }
+
+    #[test]
+    fn issue_364_swept_obstacle_clamp_unit_invariants() {
+        use crate::query::{SurfaceLeg, move_along_surface, move_along_surface_traced};
+        use crate::{NavMesh, NavPoint, ObstacleFootprint, ObstacleShape, PolyInput};
+        use scrim_math::glam::Quat;
+        use scrim_math::spatial::quat_from_rotation_y;
+
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let quad = NavMesh::from_polys(
+            vec![
+                p(-20.0, -20.0),
+                p(-20.0, 20.0),
+                p(20.0, 20.0),
+                p(20.0, -20.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+
+        // 1. `move_along_surface_traced` matches `move_along_surface` bit-for-bit across
+        //    single wall-slide, multi-wall 90-degree corner, non-planar warped quad fan splits,
+        //    and a 2-poly stepped vertical riser, emitting continuous polylines throughout.
+        {
+            let assert_traced_parity =
+                |mesh: &NavMesh, start: NavPoint, target: Vec3| -> (NavPoint, Vec<SurfaceLeg>) {
+                    let plain = move_along_surface(mesh, start, target, u32::MAX).unwrap();
+                    let mut legs = Vec::new();
+                    let traced =
+                        move_along_surface_traced(mesh, start, target, u32::MAX, &mut legs)
+                            .unwrap();
+                    assert_eq!(traced.poly, plain.poly);
+                    assert_eq!(
+                        traced.pos.to_array().map(f32::to_bits),
+                        plain.pos.to_array().map(f32::to_bits)
+                    );
+                    assert!(!legs.is_empty());
+                    assert_eq!(legs[0].a, start.pos);
+                    assert_eq!(legs.last().unwrap().b, traced.pos);
+                    for w in legs.windows(2) {
+                        assert_eq!(
+                            w[0].b, w[1].a,
+                            "traced legs must be continuous without synthetic gaps: {legs:?}"
+                        );
+                    }
+                    (traced, legs)
+                };
+
+            // 1a. Single wall-slide.
+            let (_, legs_1a) = assert_traced_parity(
+                &quad,
+                NavPoint {
+                    pos: p(0.0, 20.0),
+                    poly: 0,
+                    dist_sq: 0.0,
+                },
+                p(2.0, 21.0),
+            );
+            assert!(
+                legs_1a.len() >= 2,
+                "single wall-slide should emit >= 2 legs: {legs_1a:?}"
+            );
+            assert!(
+                legs_1a
+                    .iter()
+                    .all(|l| !((l.b.x - l.a.x).abs() < 1e-5 && (l.b.z - l.a.z) < -1e-5)),
+                "single wall-slide must not emit a synthetic inward -Z wall-pullback spike leg: {legs_1a:?}"
+            );
+            // 1b. Multi-wall 90-degree corner (hits +Z wall, slides into +X wall).
+            let (_, legs_1b) = assert_traced_parity(
+                &quad,
+                NavPoint {
+                    pos: p(19.0, 19.0),
+                    poly: 0,
+                    dist_sq: 0.0,
+                },
+                p(23.0, 22.0),
+            );
+            assert!(
+                legs_1b.len() >= 2,
+                "multi-wall corner slide should emit >= 2 legs: {legs_1b:?}"
+            );
+            assert!(
+                legs_1b[..legs_1b.len() - 1].iter().all(|l| {
+                    let dx = l.b.x - l.a.x;
+                    let dz = l.b.z - l.a.z;
+                    !((dx.abs() < 1e-5 && dz < -1e-5) || (dz.abs() < 1e-5 && dx < -1e-5))
+                }),
+                "multi-wall corner slide must not emit a synthetic intermediate inward perpendicular pullback spike leg: {legs_1b:?}"
+            );
+            // 1c. Non-planar warped quad (splits across internal fan diagonal) fed into clamp.
+            let warped = NavMesh::from_polys(
+                vec![
+                    Vec3::new(-5.0, 0.0, -5.0),
+                    Vec3::new(-5.0, 0.0, 5.0),
+                    Vec3::new(5.0, 1.5, 5.0),
+                    Vec3::new(5.0, 0.0, -5.0),
+                ],
+                &[PolyInput::new(vec![0, 1, 2, 3])],
+            )
+            .unwrap();
+            let (warped_np, warped_legs) = assert_traced_parity(
+                &warped,
+                NavPoint {
+                    pos: Vec3::new(-4.0, 0.0, 4.0),
+                    poly: 0,
+                    dist_sq: 0.0,
+                },
+                Vec3::new(4.0, 0.0, -4.0),
+            );
+            assert!(
+                warped_legs.len() >= 2,
+                "non-planar quad crossing fan diagonal should emit >= 2 sub-legs: {warped_legs:?}"
+            );
+            let warped_post = [ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 0.25, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.2, 1.0, 0.2),
+                false,
+            )];
+            let warped_cands = super::lanes::Obstacles::new(&warped_post, [0.1]);
+            let (warped_clamped, _) = super::clamp_surface_legs_by_obstacles(
+                &warped,
+                &warped_legs,
+                warped_np.pos,
+                Some(warped_np),
+                0.1,
+                &warped_cands,
+                true,
+            );
+            assert!(
+                warped_clamped.x < 0.0 && warped_clamped.z > 0.0,
+                "warped-quad fan legs must clamp on near side of post: {warped_clamped:?}"
+            );
+            assert!(warped_post[0].push_out_xz(warped_clamped, 0.1).is_none());
+            // 1d. 2-poly stepped vertical riser (`y = 0` -> `y = 2` across portal at `x = 0`).
+            let stepped = NavMesh::from_raw_parts(
+                vec![
+                    Vec3::new(-5.0, 0.0, -5.0),
+                    Vec3::new(-5.0, 0.0, 5.0),
+                    Vec3::new(0.0, 0.0, 5.0),
+                    Vec3::new(0.0, 0.0, -5.0),
+                    Vec3::new(0.0, 2.0, -5.0),
+                    Vec3::new(0.0, 2.0, 5.0),
+                    Vec3::new(5.0, 2.0, 5.0),
+                    Vec3::new(5.0, 2.0, -5.0),
+                ],
+                vec![
+                    crate::mesh::RawPolySpec {
+                        verts: vec![0, 1, 2, 3],
+                        neighbors: vec![None, None, Some(1), None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                    crate::mesh::RawPolySpec {
+                        verts: vec![4, 5, 6, 7],
+                        neighbors: vec![Some(0), None, None, None],
+                        area_mask: 1,
+                        cost_mul: 1.0,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            let (stepped_np, stepped_legs) = assert_traced_parity(
+                &stepped,
+                NavPoint {
+                    pos: Vec3::new(-1.0, 0.0, 0.0),
+                    poly: 0,
+                    dist_sq: 0.0,
+                },
+                Vec3::new(2.0, 0.0, 0.0),
+            );
+            assert!(
+                stepped_legs.iter().any(|l| l.is_riser),
+                "stepped portal walk must emit a riser leg: {stepped_legs:?}"
+            );
+            // Feeding real `move_along_surface_traced` stepped legs into `clamp_surface_legs_by_obstacles`
+            // stops cleanly on pre-riser poly 0 both when exiting the upper post AND when ending
+            // inside the near half-space of an upper-deck post right after the riser.
+            let upper_post = [ObstacleFootprint::from_pose(
+                Vec3::new(0.0, 2.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.25, 0.4, 0.25),
+                false,
+            )];
+            let upper_cands = super::lanes::Obstacles::new(&upper_post, [0.1]);
+            let (clamped_step, clamped_step_np) = super::clamp_surface_legs_by_obstacles(
+                &stepped,
+                &stepped_legs,
+                stepped_np.pos,
+                Some(stepped_np),
+                0.1,
+                &upper_cands,
+                true,
+            );
+            assert_eq!(clamped_step, Vec3::new(0.0, 0.0, 0.0));
+            assert_eq!(clamped_step_np.unwrap().poly, 0);
+
+            let (near_step_np, near_step_legs) = assert_traced_parity(
+                &stepped,
+                NavPoint {
+                    pos: Vec3::new(-0.5, 0.0, 0.0),
+                    poly: 0,
+                    dist_sq: 0.0,
+                },
+                Vec3::new(0.05, 0.0, 0.0),
+            );
+            let near_upper = [ObstacleFootprint::from_pose(
+                Vec3::new(0.20, 2.0, 0.0),
+                Quat::IDENTITY,
+                ObstacleShape::Cylinder,
+                Vec3::new(0.25, 0.4, 0.25),
+                false,
+            )];
+            let near_upper_cands = super::lanes::Obstacles::new(&near_upper, [0.1]);
+            let (clamped_near_step, clamped_near_np) = super::clamp_surface_legs_by_obstacles(
+                &stepped,
+                &near_step_legs,
+                near_step_np.pos,
+                Some(near_step_np),
+                0.1,
+                &near_upper_cands,
+                true,
+            );
+            assert_eq!(clamped_near_step, Vec3::new(0.0, 0.0, 0.0));
+            assert_eq!(clamped_near_np.unwrap().poly, 0);
+        }
+
+        // 2. Cylinder crossing regimes: clear-to-clear, center landing, far-hemisphere landing,
+        //    exact-rim start, near-hemisphere grazing slide (untouched), and already-overlapping
+        //    start (untouched so push-out escapes).
+        let cyl = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.05, 1.0, 0.05),
+            false,
+        );
+        let cyl_obs = [cyl];
+        let cyl_cands = super::lanes::Obstacles::new(&cyl_obs, [0.1]);
+        let r = 0.1_f32;
+        for (label, a, b, expect_clamped) in [
+            ("clear_to_clear", p(-0.25, 0.0), p(0.25, 0.0), true),
+            ("exact_center", p(-0.25, 0.0), p(0.0, 0.0), true),
+            ("far_hemisphere", p(-0.25, 0.0), p(0.04, 0.0), true),
+            ("exact_rim_start", p(-0.15, 0.0), p(0.25, 0.0), true),
+            ("near_hemisphere_graze", p(-0.25, 0.0), p(-0.12, 0.0), false),
+            ("already_overlapping", p(-0.08, 0.0), p(0.25, 0.0), false),
+            ("genuine_tangent", p(-0.25, 0.15), p(0.25, 0.15), false),
+        ] {
+            let legs = [SurfaceLeg {
+                poly: Some(0),
+                a,
+                b,
+                is_riser: false,
+            }];
+            let moved_np = Some(NavPoint {
+                pos: b,
+                poly: 0,
+                dist_sq: 0.0,
+            });
+            let (out, out_np) = super::clamp_surface_legs_by_obstacles(
+                &quad, &legs, b, moved_np, r, &cyl_cands, true,
+            );
+            assert!(out_np.is_some());
+            if expect_clamped {
+                assert!(
+                    out.x <= -0.15 + 1e-5,
+                    "{label}: expected clamp on near side <= -0.15, got {out:?}"
+                );
+                assert!(
+                    cyl.push_out_xz(out, r).is_none(),
+                    "{label}: clamped point must be clear: {out:?}"
+                );
+                assert!(
+                    cyl.blocked_interval_on_segment(a, out, r).is_none(),
+                    "{label}: clamped sub-segment must never enter cylinder: a={a:?} out={out:?}"
+                );
+            } else {
+                assert_eq!(out, b, "{label}: should leave moved_pos untouched");
+            }
+        }
+
+        // 3. Box crossing regimes: rotated thin box clear-to-clear, square box perpendicular-zone
+        //    core crossing (`(-0.25, 0.02) -> (+0.02, 0.03)`), and skinny-box rounded-corner
+        //    near-side graze (must NOT false-positive).
+        {
+            let rot_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                quat_from_rotation_y(std::f32::consts::FRAC_PI_4),
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.8),
+                false,
+            );
+            let obs = [rot_box];
+            let cands = super::lanes::Obstacles::new(&obs, [0.1]);
+            let a = p(-0.5, 0.0);
+            let b = p(0.5, 0.0);
+            let legs = [SurfaceLeg {
+                poly: Some(0),
+                a,
+                b,
+                is_riser: false,
+            }];
+            let (out, _) =
+                super::clamp_surface_legs_by_obstacles(&quad, &legs, b, None, r, &cands, false);
+            assert!(
+                out.x < 0.0,
+                "rotated thin box must clamp near side: {out:?}"
+            );
+            assert!(rot_box.push_out_xz(out, r).is_none());
+            assert!(rot_box.blocked_interval_on_segment(a, out, r).is_none());
+
+            let sq_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.05),
+                false,
+            );
+            let sq_obs = [sq_box];
+            let sq_cands = super::lanes::Obstacles::new(&sq_obs, [0.1]);
+            let a = p(-0.25, 0.02);
+            let b = p(0.02, 0.03);
+            let legs = [SurfaceLeg {
+                poly: Some(0),
+                a,
+                b,
+                is_riser: false,
+            }];
+            let (out, _) =
+                super::clamp_surface_legs_by_obstacles(&quad, &legs, b, None, r, &sq_cands, false);
+            assert!(
+                out.x <= -0.15 + 1e-5,
+                "box core perpendicular-Voronoi midline crossing must clamp: {out:?}"
+            );
+            assert!(sq_box.push_out_xz(out, r).is_none());
+
+            let skinny_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 5.0),
+                false,
+            );
+            let sk_obs = [skinny_box];
+            let sk_cands = super::lanes::Obstacles::new(&sk_obs, [0.1]);
+            for (label, a, b) in [
+                ("flat_corner_graze", p(-0.16, 5.04), p(-0.14, -4.90)),
+                ("steep_corner_graze", p(-0.125, 5.075), p(-0.14, -4.90)),
+            ] {
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &legs, b, None, r, &sk_cands, false,
+                );
+                assert_eq!(
+                    out, b,
+                    "{label}: shallow near-side graze along skinny box from rounded corner must not clamp"
+                );
+            }
+
+            // Near-corner midline crossings & corner-to-far-corner opposite-face crossings
+            // (thin wall, wide box, square box, plus 45-degree rotated equivalents).
+            let thin_wall = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.50),
+                false,
+            );
+            let wide_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(5.0, 1.0, 0.50),
+                false,
+            );
+            let tw_obs = [thin_wall];
+            let tw_cands = super::lanes::Obstacles::new(&tw_obs, [0.1]);
+            let wb_obs = [wide_box];
+            let wb_cands = super::lanes::Obstacles::new(&wb_obs, [0.1]);
+            for (label, obs_fp, cands, a, b, max_near_x) in [
+                (
+                    "thin_wall_core_midline",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.16, 0.5005),
+                    p(0.049, 0.4995),
+                    -0.1499_f32,
+                ),
+                (
+                    "thin_wall_cap_midline",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.16, 0.5005),
+                    p(0.049, 0.505),
+                    -0.1499_f32,
+                ),
+                (
+                    "sq_box_near_corner_core",
+                    &sq_box,
+                    &sq_cands,
+                    p(-0.16, 0.0505),
+                    p(0.049, 0.0495),
+                    -0.1499_f32,
+                ),
+                (
+                    "thin_wall_a2_far_corner",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.13, 0.565),
+                    p(0.065, 0.585),
+                    -0.05_f32,
+                ),
+                (
+                    "thin_wall_b_far_corner",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.125, 0.580),
+                    p(0.10, 0.57),
+                    -0.05_f32,
+                ),
+                (
+                    "thin_wall_c_45deg_far_corner",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.125, 0.57071068),
+                    p(0.08, 0.57071068),
+                    -0.05_f32,
+                ),
+                (
+                    "wide_box_a2_far_corner",
+                    &wide_box,
+                    &wb_cands,
+                    p(-5.08, 0.565),
+                    p(5.015, 0.585),
+                    -5.0_f32,
+                ),
+                (
+                    "wide_box_b_far_corner",
+                    &wide_box,
+                    &wb_cands,
+                    p(-5.075, 0.580),
+                    p(5.05, 0.57),
+                    -5.0_f32,
+                ),
+            ] {
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) =
+                    super::clamp_surface_legs_by_obstacles(&quad, &legs, b, None, r, cands, false);
+                assert!(
+                    out.x <= max_near_x + 1e-4,
+                    "{label}: crossing must clamp on near side (<= {max_near_x}), got {out:?}"
+                );
+                assert!(obs_fp.push_out_xz(out, r).is_none());
+                assert!(obs_fp.blocked_interval_on_segment(a, out, r).is_none());
+            }
+
+            // Rotated 45-degree variants of A2, B, and C opposite-face corner crossings.
+            let q45 = quat_from_rotation_y(std::f32::consts::FRAC_PI_4);
+            let rot_thin = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                q45,
+                ObstacleShape::Box,
+                Vec3::new(0.05, 1.0, 0.50),
+                false,
+            );
+            let rot_thin_obs = [rot_thin];
+            let rot_thin_cands = super::lanes::Obstacles::new(&rot_thin_obs, [0.1]);
+            for (label, a_loc, b_loc) in [
+                ("rot45_a2", p(-0.13, 0.565), p(0.065, 0.585)),
+                ("rot45_b", p(-0.125, 0.580), p(0.10, 0.57)),
+                ("rot45_c", p(-0.125, 0.57071068), p(0.08, 0.57071068)),
+            ] {
+                let a = q45 * a_loc;
+                let b = q45 * b_loc;
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &legs,
+                    b,
+                    None,
+                    r,
+                    &rot_thin_cands,
+                    false,
+                );
+                let out_local_x = out.x * rot_thin.axis_x.x + out.z * rot_thin.axis_x.z;
+                assert!(
+                    out_local_x <= -0.05 + 1e-4,
+                    "{label}: rotated opposite-face crossing must clamp on near side, got out={out:?} local_x={out_local_x}"
+                );
+                assert!(rot_thin.push_out_xz(out, r).is_none());
+                assert!(rot_thin.blocked_interval_on_segment(a, out, r).is_none());
+            }
+
+            // Flat-face (+Z) entries cutting diagonally through the solid core and exiting onto
+            // a perpendicular (±X) face (`dot == 0.0`), both `!in_core` and `in_core`, plus a
+            // 45-degree rotated variant and a same-face `in_core` control that remains allowed.
+            let unit_sq_box = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 0.5),
+                false,
+            );
+            let usq_obs = [unit_sq_box];
+            let usq_cands = super::lanes::Obstacles::new(&usq_obs, [0.1]);
+            for (label, obs_fp, cands, a, b, min_near_z) in [
+                (
+                    "wide_box_flat_to_perp_outside_core",
+                    &wide_box,
+                    &wb_cands,
+                    p(-4.99, 0.601),
+                    p(5.09, 0.001),
+                    0.60_f32,
+                ),
+                (
+                    "wide_box_flat_to_perp_in_core",
+                    &wide_box,
+                    &wb_cands,
+                    p(-4.99, 0.601),
+                    p(4.99, 0.001),
+                    0.60_f32,
+                ),
+                (
+                    "sq_box_flat_to_perp",
+                    &unit_sq_box,
+                    &usq_cands,
+                    p(-0.49, 0.601),
+                    p(0.59, 0.001),
+                    0.60_f32,
+                ),
+                (
+                    "sq_box_flat_to_perp_in_core",
+                    &unit_sq_box,
+                    &usq_cands,
+                    p(-0.49, 0.601),
+                    p(0.49, 0.001),
+                    0.60_f32,
+                ),
+                (
+                    "thin_wall_flat_to_perp",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.049, 0.601),
+                    p(0.14, 0.001),
+                    0.60_f32,
+                ),
+                (
+                    "thin_wall_flat_to_perp_in_core",
+                    &thin_wall,
+                    &tw_cands,
+                    p(-0.049, 0.601),
+                    p(0.04, 0.001),
+                    0.60_f32,
+                ),
+                // Corner-cap entries cutting through the flat `+Z` solid face into the core
+                // and ending in the `+X` Voronoi zone (Pass 4 P1-1).
+                (
+                    "unit_sq_corner_cap_to_core_perp",
+                    &unit_sq_box,
+                    &usq_cands,
+                    p(0.501, 0.6005),
+                    p(0.01, 0.001),
+                    0.599_f32,
+                ),
+                (
+                    "wide_box_corner_cap_to_core_perp",
+                    &wide_box,
+                    &wb_cands,
+                    p(5.001, 0.6005),
+                    p(4.51, 0.001),
+                    0.599_f32,
+                ),
+                (
+                    "thin_wall_corner_cap_to_core_perp",
+                    &thin_wall,
+                    &tw_cands,
+                    p(0.051, 0.6005),
+                    p(0.001, 0.001),
+                    0.599_f32,
+                ),
+                (
+                    "skinny_box_corner_cap_to_core_perp",
+                    &skinny_box,
+                    &sk_cands,
+                    p(0.051, 5.1005),
+                    p(0.001, 4.90),
+                    5.099_f32,
+                ),
+            ] {
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) =
+                    super::clamp_surface_legs_by_obstacles(&quad, &legs, b, None, r, cands, false);
+                assert!(
+                    out.z >= min_near_z - 1e-4,
+                    "{label}: crossing must clamp on near +Z side (>= {min_near_z}), got {out:?}"
+                );
+                assert!(obs_fp.push_out_xz(out, r).is_none());
+                assert!(obs_fp.blocked_interval_on_segment(a, out, r).is_none());
+            }
+
+            // 1-ULP `t0_enter` downward rounding pushing a strictly flat `+Z` entry past `hx`
+            // on `wide_box` with `r = 0.125` (Pass 4 P1-1 Case 2).
+            {
+                let a = p(6.72_f32.next_down().next_down(), 2.875);
+                let b = p(4.57_f32, 0.0625);
+                let r125 = 0.125_f32;
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &legs, b, None, r125, &wb_cands, false,
+                );
+                assert!(
+                    out.z >= 0.625 - 1e-4,
+                    "1-ULP t0_enter flat-face core plunge must clamp on +Z side, got {out:?}"
+                );
+                assert!(wide_box.push_out_xz(out, r125).is_none());
+                assert!(wide_box.blocked_interval_on_segment(a, out, r125).is_none());
+            }
+
+            // Multi-leg `move_along_surface_traced` slanted-wall slides slicing across two
+            // solid-core faces of `wide_box` (Pass 4 P1-2 Counterexamples A and B).
+            {
+                // Counterexample A: leg 0 enters `+Z` core to `(4.50, 0.20)`, leg 1 slices out
+                // the solid `+X` face into the `NE` corner cap `(5.085, 0.538)`.
+                let wall_a = NavMesh::from_polys(
+                    vec![
+                        p(-10.0, -8.171_579),
+                        p(-10.0, 10.0),
+                        p(10.0, 10.0),
+                        p(10.0, 3.375_426),
+                    ],
+                    &[PolyInput::new(vec![0, 1, 2, 3])],
+                )
+                .unwrap();
+                let start_a = NavPoint {
+                    pos: p(4.099, 0.601),
+                    poly: 0,
+                    dist_sq: 0.0,
+                };
+                let target_a = p(4.099 + 2.2465, 0.601 - 2.2465);
+                let mut legs_a = Vec::new();
+                let moved_a =
+                    move_along_surface_traced(&wall_a, start_a, target_a, u32::MAX, &mut legs_a)
+                        .unwrap();
+                assert!(
+                    legs_a.len() >= 2 && moved_a.pos.x > 5.0,
+                    "Counterexample A precondition must slide past x=5.0: moved={moved_a:?} legs={legs_a:?}"
+                );
+                let (out_a, _) = super::clamp_surface_legs_by_obstacles(
+                    &wall_a,
+                    &legs_a,
+                    moved_a.pos,
+                    Some(moved_a),
+                    r,
+                    &wb_cands,
+                    true,
+                );
+                assert!(
+                    out_a.z >= 0.60 - 1e-4,
+                    "Counterexample A must clamp on +Z entry before slicing out +X face: out={out_a:?}"
+                );
+                assert!(wide_box.push_out_xz(out_a, r).is_none());
+                assert!(
+                    wide_box
+                        .blocked_interval_on_segment(start_a.pos, out_a, r)
+                        .is_none()
+                );
+
+                // Counterexample B: leg 0 hits slanted wall at `(5.085, 0.45)` (`!in_core`), leg 1
+                // slices straight across the `[+X -> +Z]` solid corner to `(4.50, 0.53)` (`!in_core`).
+                let wall_b = NavMesh::from_polys(
+                    vec![
+                        p(-10.0, 2.512_906),
+                        p(-10.0, 10.0),
+                        p(10.0, 10.0),
+                        p(10.0, -0.222_137),
+                    ],
+                    &[PolyInput::new(vec![0, 1, 2, 3])],
+                )
+                .unwrap();
+                let start_b = NavPoint {
+                    pos: p(5.105, 0.53),
+                    poly: 0,
+                    dist_sq: 0.0,
+                };
+                let target_b = p(5.105 - 1.3356, 0.53 - 5.3424);
+                let mut legs_b = Vec::new();
+                let moved_b =
+                    move_along_surface_traced(&wall_b, start_b, target_b, u32::MAX, &mut legs_b)
+                        .unwrap();
+                assert!(
+                    legs_b.len() >= 2 && moved_b.pos.x < 4.7 && moved_b.pos.z > 0.5,
+                    "Counterexample B precondition must slice core corner to +Z slab: moved={moved_b:?} legs={legs_b:?}"
+                );
+                let (out_b, _) = super::clamp_surface_legs_by_obstacles(
+                    &wall_b,
+                    &legs_b,
+                    moved_b.pos,
+                    Some(moved_b),
+                    r,
+                    &wb_cands,
+                    true,
+                );
+                assert!(
+                    out_b.x >= 5.095,
+                    "Counterexample B must clamp at NE entry before slicing [+X -> +Z] corner: out={out_b:?}"
+                );
+                assert!(wide_box.push_out_xz(out_b, r).is_none());
+                assert!(
+                    wide_box
+                        .blocked_interval_on_segment(start_b.pos, out_b, r)
+                        .is_none()
+                );
+            }
+
+            // 45-degree rotated `unit_sq_box` flat-face-to-perp-face crossing.
+            let rot_sq = ObstacleFootprint::from_pose(
+                Vec3::ZERO,
+                q45,
+                ObstacleShape::Box,
+                Vec3::new(0.5, 1.0, 0.5),
+                false,
+            );
+            let rot_sq_obs = [rot_sq];
+            let rot_sq_cands = super::lanes::Obstacles::new(&rot_sq_obs, [0.1]);
+            {
+                let a = q45 * p(-0.49, 0.601);
+                let b = q45 * p(0.59, 0.001);
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &legs,
+                    b,
+                    None,
+                    r,
+                    &rot_sq_cands,
+                    false,
+                );
+                let out_local_z = out.x * rot_sq.axis_z.x + out.z * rot_sq.axis_z.z;
+                assert!(
+                    out_local_z >= 0.60 - 1e-4,
+                    "rot45 sq_box flat-to-perp must clamp on near local +Z side, got out={out:?} local_z={out_local_z}"
+                );
+                assert!(rot_sq.push_out_xz(out, r).is_none());
+                assert!(rot_sq.blocked_interval_on_segment(a, out, r).is_none());
+            }
+
+            // Same-face `in_core` shallow dip (`dot == 1.0`) remains allowed for smooth push-out.
+            {
+                let a = p(-0.01, 0.601);
+                let b = p(0.01, 0.49);
+                let legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a,
+                    b,
+                    is_riser: false,
+                }];
+                let (out, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &legs, b, None, r, &tw_cands, false,
+                );
+                assert_eq!(
+                    out, b,
+                    "same-face shallow in_core dip must remain allowed for smooth push-out"
+                );
+            }
+
+            // Pass 5 P1 regressions: vertical `y_lo`/`y_hi` sloped-ramp entries into Box and
+            // Cylinder interiors, 2-leg ramp knee ending at exact `y == y_lo`, and `r == 0.0`
+            // rotated-box face boundary start.
+            {
+                // Counterexample 1: ascending `y_lo = -1.5` and descending `y_hi = +1.5` ramp
+                // entries on both `unit_sq_box` and `wide_box`.
+                for (label, obs_fp, cands, a, b, expect_below) in [
+                    (
+                        "unit_sq_y_lo_asc",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(-0.40, -1.52, 0.45),
+                        Vec3::new(0.55, -1.425, 0.45),
+                        true,
+                    ),
+                    (
+                        "unit_sq_y_hi_desc",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(-0.40, 1.52, 0.45),
+                        Vec3::new(0.55, 1.425, 0.45),
+                        false,
+                    ),
+                    (
+                        "wide_box_y_lo_asc",
+                        &wide_box,
+                        &wb_cands,
+                        Vec3::new(-2.0, -1.52, 0.45),
+                        Vec3::new(5.05, -1.425, 0.45),
+                        true,
+                    ),
+                    // Pass 6 P1 #1: `leg.a` outside `[-hx, hx] × [-hz, hz]` in XZ entering
+                    // vertically through `y_lo`/`y_hi` straight into the solid core.
+                    (
+                        "unit_sq_y_lo_outside_core_asc",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(0.0, -1.535, 0.55),
+                        Vec3::new(0.0, -1.481, 0.01),
+                        true,
+                    ),
+                    (
+                        "unit_sq_y_hi_outside_core_desc",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(0.0, 1.535, 0.55),
+                        Vec3::new(0.0, 1.481, 0.01),
+                        false,
+                    ),
+                    (
+                        "unit_sq_y_lo_clear_y_and_xz_asc",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(0.0, -1.59, 0.62),
+                        Vec3::new(0.0, -1.482, 0.01),
+                        true,
+                    ),
+                    (
+                        "wide_box_y_lo_outside_core_diag",
+                        &wide_box,
+                        &wb_cands,
+                        Vec3::new(-0.5, -1.535, 0.55),
+                        Vec3::new(0.5, -1.481, 0.01),
+                        true,
+                    ),
+                ] {
+                    let legs = [SurfaceLeg {
+                        poly: None,
+                        a,
+                        b,
+                        is_riser: false,
+                    }];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b, None, r, cands, false,
+                    );
+                    if expect_below {
+                        assert!(
+                            out.y < -1.5,
+                            "{label}: y_lo entry must clamp strictly below -1.5: out={out:?}"
+                        );
+                    } else {
+                        assert!(
+                            out.y > 1.5,
+                            "{label}: y_hi entry must clamp strictly above +1.5: out={out:?}"
+                        );
+                    }
+                    assert!(obs_fp.push_out_xz(out, r).is_none());
+                    assert!(obs_fp.blocked_interval_on_segment(a, out, r).is_none());
+                }
+
+                // Counterexample 2: 2-leg ramp knee ending at exact `y == y_lo = -1.50`.
+                let knee_legs = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-0.40, -1.52, 0.45),
+                        b: Vec3::new(-0.40, -1.50, 0.45),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-0.40, -1.50, 0.45),
+                        b: Vec3::new(0.55, -1.49, 0.45),
+                        is_riser: false,
+                    },
+                ];
+                let (out_knee, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &knee_legs,
+                    knee_legs[1].b,
+                    None,
+                    r,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_knee.y < -1.5,
+                    "2-leg knee at exact y==y_lo must clamp clear below -1.5: out={out_knee:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_knee, r).is_none());
+
+                // Counterexample 3: `r == 0.0` rotated-box exact/near-face start crossing into
+                // the `+Z` Voronoi zone (explicitly asserting clear start precondition).
+                let mut a_rot_face = q45 * p(-0.5, 0.495);
+                if rot_sq.push_out_xz(a_rot_face, 0.0).is_some() {
+                    a_rot_face -= rot_sq.axis_x * 1e-6;
+                }
+                assert!(
+                    rot_sq.push_out_xz(a_rot_face, 0.0).is_none(),
+                    "Counterexample 3 precondition: start must be clear at r==0"
+                );
+                let b_rot_face = q45 * p(-0.49, 0.495);
+                let legs_r0 = [SurfaceLeg {
+                    poly: None,
+                    a: a_rot_face,
+                    b: b_rot_face,
+                    is_riser: false,
+                }];
+                let (out_r0, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &legs_r0,
+                    b_rot_face,
+                    None,
+                    0.0,
+                    &rot_sq_cands,
+                    false,
+                );
+                let out_r0_lx = out_r0.x * rot_sq.axis_x.x + out_r0.z * rot_sq.axis_x.z;
+                assert!(
+                    out_r0_lx <= -0.5 + 1e-5,
+                    "r==0 rotated box face entry must not penetrate into +Z Voronoi zone: out={out_r0:?} lx={out_r0_lx}"
+                );
+                assert!(rot_sq.push_out_xz(out_r0, 0.0).is_none());
+                assert!(
+                    rot_sq
+                        .blocked_interval_on_segment(a_rot_face, out_r0, 0.0)
+                        .is_none()
+                );
+
+                // Symmetric Cylinder vertical `y_lo` interior ramp entry (standard + tiny `pen=5e-5`
+                // sub-`1e-4` exact `f64` entry).
+                let wide_cyl = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    false,
+                );
+                let wc_obs = [wide_cyl];
+                let wc_cands = super::lanes::Obstacles::new(&wc_obs, [0.1]);
+                let a_cyl = Vec3::new(-0.30, -1.52, 0.40);
+                let b_cyl = Vec3::new(0.30, -1.42, 0.40);
+                let cyl_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_cyl,
+                    b: b_cyl,
+                    is_riser: false,
+                }];
+                let (out_cyl, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &cyl_legs, b_cyl, None, r, &wc_cands, false,
+                );
+                assert!(
+                    out_cyl.y < -1.5,
+                    "Cylinder y_lo vertical ramp entry must clamp strictly below -1.5: out={out_cyl:?}"
+                );
+                assert!(wide_cyl.push_out_xz(out_cyl, r).is_none());
+                assert!(
+                    wide_cyl
+                        .blocked_interval_on_segment(a_cyl, out_cyl, r)
+                        .is_none()
+                );
+
+                let a_tiny = Vec3::new(-0.09995, -1.52, 0.0);
+                let b_tiny = Vec3::new(-0.09995, -1.48, 0.0);
+                let tiny_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_tiny,
+                    b: b_tiny,
+                    is_riser: false,
+                }];
+                let (out_tiny, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &tiny_legs, b_tiny, None, 0.05, &cyl_cands, false,
+                );
+                assert!(
+                    out_tiny.y < -1.5,
+                    "tiny cylinder exact f64 y_lo entry (pen=5e-5) must clamp strictly below -1.5: out={out_tiny:?}"
+                );
+                assert!(cyl.push_out_xz(out_tiny, 0.05).is_none());
+                assert!(
+                    cyl.blocked_interval_on_segment(a_tiny, out_tiny, 0.05)
+                        .is_none()
+                );
+
+                // Steep long leg (`d_q << d_p`) must match `query::clip_y_plane` precision without
+                // `a + t * (b - a)` cancellation when entering `y_lo = -1.5`.
+                let a_steep_cyl = Vec3::new(0.0, -100_000.0, 100_000.0);
+                let b_steep_cyl = Vec3::new(-0.1499999, -1.499999, 0.0);
+                assert!(cyl.push_out_xz(a_steep_cyl, r).is_none());
+                assert!(
+                    cyl.blocked_interval_on_segment(a_steep_cyl, b_steep_cyl, r)
+                        .is_some()
+                );
+                let steep_cyl_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_steep_cyl,
+                    b: b_steep_cyl,
+                    is_riser: false,
+                }];
+                let (out_steep_cyl, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &steep_cyl_legs,
+                    b_steep_cyl,
+                    None,
+                    r,
+                    &cyl_cands,
+                    false,
+                );
+                assert!(
+                    out_steep_cyl.y < -1.5,
+                    "steep long-leg cylinder y_lo entry must clamp strictly below -1.5: out={out_steep_cyl:?}"
+                );
+                assert!(cyl.push_out_xz(out_steep_cyl, r).is_none());
+                assert!(
+                    cyl.blocked_interval_on_segment(a_steep_cyl, out_steep_cyl, r)
+                        .is_none()
+                );
+
+                let a_steep_box = Vec3::new(0.0, -100_000.0, 100_000.0);
+                let b_steep_box = Vec3::new(0.0, -1.499999, 0.49999);
+                assert!(unit_sq_box.push_out_xz(a_steep_box, 0.0).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(a_steep_box, b_steep_box, 0.0)
+                        .is_some()
+                );
+                let steep_box_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_steep_box,
+                    b: b_steep_box,
+                    is_riser: false,
+                }];
+                let (out_steep_box, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &steep_box_legs,
+                    b_steep_box,
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_steep_box.y < -1.5,
+                    "steep long-leg box y_lo entry must clamp strictly below -1.5: out={out_steep_box:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_steep_box, 0.0).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(a_steep_box, out_steep_box, 0.0)
+                        .is_none()
+                );
+            }
+
+            // Pass 7 exact-corner solid-core tie regressions (`first_core_mask` sets both
+            // orthogonal faces): approaches predominantly from one face must clamp instead of
+            // tunneling through the corner and ejecting out the perpendicular face (both `r > 0`
+            // and `r == 0`, axis-aligned and rotated), while shallow 45-degree corner dips and
+            // same-face 2-leg corner slides stay unclamped.
+            {
+                let r_exact = 0.125_f32;
+                let wide_2 = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(2.0, 1.0, 0.5),
+                    false,
+                );
+                let wide_2_obs = [wide_2];
+                let wide_2_cands = super::lanes::Obstacles::new(&wide_2_obs, [r_exact]);
+
+                let wide_4 = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(4.0, 1.0, 0.5),
+                    false,
+                );
+                let wide_4_obs = [wide_4];
+                let wide_4_cands = super::lanes::Obstacles::new(&wide_4_obs, [r_exact]);
+
+                // Exact dyadic `lo_x == lo_z` corner ties (`ce1a_unit_sq`, `ce1b_wide_2`) and
+                // near-tie 31-deg corner entries (`ce3_wide_4_31deg` + `0.65_f32.next_up()` twin
+                // flipping `clip_core` from `FACE_POS_X` to `FACE_POS_Z`), plus single-leg rounded
+                // corner-cap crossings into the perpendicular `+Z` face (`wide_box` & `r=0.05`
+                // `unit_sq_box`) and `s0 == s1 == 1.0` core-boundary landing (`clip_core == None`).
+                for (label, obs_fp, cands, rad, a, b, min_x) in [
+                    (
+                        "ce1a_unit_sq_exact_tie",
+                        unit_sq_box,
+                        &usq_cands,
+                        r_exact,
+                        p(0.75, 0.50390625),
+                        p(0.25, 0.49609375),
+                        0.62,
+                    ),
+                    (
+                        "ce1b_wide_2_exact_tie",
+                        wide_2,
+                        &wide_2_cands,
+                        r_exact,
+                        p(2.25, 0.50390625),
+                        p(0.25, 0.47265625),
+                        2.12,
+                    ),
+                    (
+                        "ce3_wide_4_31deg_near_tie_x",
+                        wide_4,
+                        &wide_4_cands,
+                        r_exact,
+                        p(4.25, 0.65),
+                        p(3.3, 0.08),
+                        4.05,
+                    ),
+                    (
+                        "ce3_wide_4_31deg_near_tie_z_next_up",
+                        wide_4,
+                        &wide_4_cands,
+                        r_exact,
+                        p(4.25, 0.65_f32.next_up()),
+                        p(3.3, 0.08),
+                        4.05,
+                    ),
+                    (
+                        "p8_wide_box_85deg_cap_to_z",
+                        wide_box,
+                        &wb_cands,
+                        r_exact,
+                        p(5.125, 0.51),
+                        p(4.125, 0.49),
+                        5.12,
+                    ),
+                    (
+                        "p8_unit_sq_r005_cap_to_z",
+                        unit_sq_box,
+                        &usq_cands,
+                        0.05_f32,
+                        p(0.55, 0.51),
+                        p(0.25, 0.49),
+                        0.545,
+                    ),
+                    (
+                        "p8_wide_box_boundary_s0_eq_s1_eq_1",
+                        wide_box,
+                        &wb_cands,
+                        r_exact,
+                        p(5.125, 0.51),
+                        p(4.99, 0.50),
+                        5.12,
+                    ),
+                ] {
+                    assert!(
+                        obs_fp.push_out_xz(a, rad).is_none(),
+                        "{label}: start must be clear"
+                    );
+                    let legs = [SurfaceLeg {
+                        poly: None,
+                        a,
+                        b,
+                        is_riser: false,
+                    }];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b, None, rad, cands, false,
+                    );
+                    assert!(
+                        out.x >= min_x,
+                        "{label}: corner/cap +X entry must clamp on +X side: out={out:?}"
+                    );
+                    assert!(obs_fp.push_out_xz(out, rad).is_none());
+                    assert!(obs_fp.blocked_interval_on_segment(a, out, rad).is_none());
+                }
+
+                // Pass 8 2-leg wall-slide wrapping NE corner cap into perpendicular `+Z` core face.
+                let p8_wrap_legs = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.625, 0.51),
+                        b: p(0.51, 0.61),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.51, 0.61),
+                        b: p(0.25, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                assert!(
+                    unit_sq_box
+                        .push_out_xz(p8_wrap_legs[0].a, r_exact)
+                        .is_none()
+                );
+                let (out_p8_wrap, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &p8_wrap_legs,
+                    p(0.25, 0.49),
+                    None,
+                    r_exact,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_p8_wrap.x >= 0.62,
+                    "p8 2-leg corner-cap wrap into +Z must clamp on +X side: out={out_p8_wrap:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_p8_wrap, r_exact).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(p8_wrap_legs[0].a, out_p8_wrap, r_exact)
+                        .is_none()
+                );
+
+                // Counterexample 2: 2-leg exact `dot == 0.0` (`legs[1]` starts at corner `(0.5, 0.5)`).
+                let ce2_legs = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.75, 0.50),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.25, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_ce2, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &ce2_legs,
+                    p(0.25, 0.49),
+                    None,
+                    r_exact,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_ce2.x >= 0.62,
+                    "ce2 2-leg exact-corner +X entry must clamp on +X side: out={out_ce2:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_ce2, r_exact).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(ce2_legs[0].a, out_ce2, r_exact)
+                        .is_none()
+                );
+
+                // `r == 0.0` exact-corner dyadic ties (both +Z -> +X and +X -> +Z):
+                // `outward_normal_xz_f64` tie-breaks X on `(hx, hz)`, so the incoming ray normal
+                // must guard against perpendicular-face ejection symmetrically.
+                for (label, a, b, expect_z_side) in [
+                    (
+                        "r0_pos_z_to_pos_x",
+                        p(0.50390625, 0.75),
+                        p(0.49609375, 0.25),
+                        true,
+                    ),
+                    (
+                        "r0_pos_x_to_pos_z",
+                        p(0.75, 0.50390625),
+                        p(0.25, 0.49609375),
+                        false,
+                    ),
+                ] {
+                    assert!(unit_sq_box.push_out_xz(a, 0.0).is_none());
+                    let legs = [SurfaceLeg {
+                        poly: None,
+                        a,
+                        b,
+                        is_riser: false,
+                    }];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b, None, 0.0, &usq_cands, false,
+                    );
+                    if expect_z_side {
+                        assert!(
+                            out.z >= 0.5,
+                            "{label}: r==0 exact-corner +Z entry must clamp on +Z side: out={out:?}"
+                        );
+                    } else {
+                        assert!(
+                            out.x >= 0.5,
+                            "{label}: r==0 exact-corner +X entry must clamp on +X side: out={out:?}"
+                        );
+                    }
+                    assert!(unit_sq_box.push_out_xz(out, 0.0).is_none());
+                    assert!(
+                        unit_sq_box
+                            .blocked_interval_on_segment(a, out, 0.0)
+                            .is_none()
+                    );
+                }
+
+                // Rotated 45-degree `r == 0.0` near-corner `+local_Z -> +local_X` entry.
+                let rot_sq_box = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    q45,
+                    ObstacleShape::Box,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    false,
+                );
+                let rot_sq_obs = [rot_sq_box];
+                let rot_sq_cands = super::lanes::Obstacles::new(&rot_sq_obs, [0.0]);
+                let a_rot_r0 = q45 * p(0.50390625, 0.75);
+                let b_rot_r0 = q45 * p(0.49609375, 0.25);
+                assert!(rot_sq_box.push_out_xz(a_rot_r0, 0.0).is_none());
+                let rot_r0_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_rot_r0,
+                    b: b_rot_r0,
+                    is_riser: false,
+                }];
+                let (out_rot_r0, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &rot_r0_legs,
+                    b_rot_r0,
+                    None,
+                    0.0,
+                    &rot_sq_cands,
+                    false,
+                );
+                let out_rot_local_z =
+                    out_rot_r0.x * rot_sq_box.axis_z.x + out_rot_r0.z * rot_sq_box.axis_z.z;
+                assert!(
+                    out_rot_local_z >= 0.5 - 1e-4,
+                    "rotated r==0 near-corner +local_Z entry must clamp on +local_Z side: out={out_rot_r0:?}, local_z={out_rot_local_z}"
+                );
+                assert!(rot_sq_box.push_out_xz(out_rot_r0, 0.0).is_none());
+                assert!(
+                    rot_sq_box
+                        .blocked_interval_on_segment(a_rot_r0, out_rot_r0, 0.0)
+                        .is_none()
+                );
+
+                // Controls: 45-degree shallow corner dip and same-face 2-leg corner slide stay
+                // unclamped so normal push-out slides cleanly along the approached face.
+                let a_dip = p(0.60, 0.60);
+                let b_dip = p(0.49, 0.49);
+                assert!(unit_sq_box.push_out_xz(a_dip, r_exact).is_none());
+                let dip_legs = [SurfaceLeg {
+                    poly: None,
+                    a: a_dip,
+                    b: b_dip,
+                    is_riser: false,
+                }];
+                let (out_dip, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad, &dip_legs, b_dip, None, r_exact, &usq_cands, false,
+                );
+                assert_eq!(
+                    out_dip, b_dip,
+                    "45-degree shallow corner dip must remain unclamped: out={out_dip:?}"
+                );
+
+                let corner_slide_2leg = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.60, 0.60),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.25, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_cs2, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &corner_slide_2leg,
+                    p(0.25, 0.49),
+                    None,
+                    r_exact,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_cs2,
+                    p(0.25, 0.49),
+                    "2-leg 45-degree corner slide must remain unclamped: out={out_cs2:?}"
+                );
+
+                let same_face_2leg = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.49, 0.75),
+                        b: p(0.49, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.49, 0.50),
+                        b: p(0.25, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_sf2, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &same_face_2leg,
+                    p(0.25, 0.49),
+                    None,
+                    r_exact,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_sf2,
+                    p(0.25, 0.49),
+                    "2-leg same-face +Z slide must remain unclamped: out={out_sf2:?}"
+                );
+
+                // Pass 9 P1 regressions: non-core corner-cap and flat-face wraps with `dot < 0.5`
+                // (`1A`: 1-ULP above solid core face, `1B`: deep 89.999-deg slide, `1C`: flat `+Z`
+                // face wrapping 89.4 deg onto `+X` cap) must clamp on the approached side, while
+                // genuine shallow exterior grazes (`dot >= 0.5`) remain unclamped.
+                for (label, a, b, expect_x_ge, expect_z_ge) in [
+                    (
+                        "p9_1a_next_up_above_core",
+                        p(5.125, 0.51),
+                        p(4.99, 0.50_f32.next_up()),
+                        Some(5.12_f32),
+                        None,
+                    ),
+                    (
+                        "p9_1b_deep_89_999deg_slide",
+                        p(5.125, 0.500002),
+                        p(0.01, 0.500001),
+                        Some(5.12_f32),
+                        None,
+                    ),
+                    (
+                        "p9_1c_flat_z_wrap_to_x_cap",
+                        p(4.99, 0.6251),
+                        p(5.10, 0.501),
+                        None,
+                        Some(0.62_f32),
+                    ),
+                ] {
+                    assert!(
+                        wide_box.push_out_xz(a, r_exact).is_none(),
+                        "{label}: start must be clear"
+                    );
+                    let legs = [SurfaceLeg {
+                        poly: None,
+                        a,
+                        b,
+                        is_riser: false,
+                    }];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b, None, r_exact, &wb_cands, false,
+                    );
+                    if let Some(min_x) = expect_x_ge {
+                        assert!(
+                            out.x >= min_x,
+                            "{label}: must clamp on approached +X side: out={out:?}"
+                        );
+                    }
+                    if let Some(min_z) = expect_z_ge {
+                        assert!(
+                            out.z >= min_z,
+                            "{label}: must clamp on approached +Z side: out={out:?}"
+                        );
+                    }
+                    assert!(wide_box.push_out_xz(out, r_exact).is_none());
+                    assert!(
+                        wide_box
+                            .blocked_interval_on_segment(a, out, r_exact)
+                            .is_none()
+                    );
+                }
+
+                // Exterior-graze controls (`dot >= 0.5`, `!in_core`) remain unclamped.
+                for (label, a, b) in [
+                    ("p9_ctrl_exterior_graze_1", p(5.05, 0.62), p(4.0, 0.60)),
+                    ("p9_ctrl_exterior_graze_2", p(6.0, 0.58), p(4.0, 0.58)),
+                ] {
+                    assert!(wide_box.push_out_xz(a, r_exact).is_none());
+                    let legs = [SurfaceLeg {
+                        poly: None,
+                        a,
+                        b,
+                        is_riser: false,
+                    }];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b, None, r_exact, &wb_cands, false,
+                    );
+                    assert_eq!(
+                        out, b,
+                        "{label}: shallow exterior graze (dot >= 0.5) must stay unclamped: out={out:?}"
+                    );
+                }
+
+                // Pass 9 P2 #1: 2-leg `r == 0.0` exact-corner incoming ray uses `legs[k_enter - 1]`
+                // when `t0_enter == 0.0` (`+Z -> (0.49, 0.49)` clamps on `+Z` instead of tie-breaking
+                // out `+X`, while `+X -> (0.49, 0.49)` stays unclamped on `+X`).
+                let r0_2leg_z = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.75),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.49, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_2z, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_2leg_z,
+                    p(0.49, 0.49),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_r0_2z.z >= 0.50,
+                    "2-leg r==0 +Z approach to exact corner must clamp on +Z side: out={out_r0_2z:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_r0_2z, 0.0).is_none());
+
+                let r0_2leg_x = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.75, 0.50),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.49, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_2x, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_2leg_x,
+                    p(0.49, 0.49),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_r0_2x,
+                    p(0.49, 0.49),
+                    "2-leg r==0 +X approach matching +X push-out normal must remain unclamped: out={out_r0_2x:?}"
+                );
+
+                // Pass 9 P2 #2: tiny positive `r = 5e-10` still enables `inflated_cap_entry`
+                // (`r_f64 > 0.0`) and clamps a 2-leg cap wrap into the perpendicular `+Z` core face.
+                let tiny_box = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    ObstacleShape::Box,
+                    Vec3::new(1e-8, 1.0, 1e-8),
+                    false,
+                );
+                let tiny_obs = [tiny_box];
+                let tiny_r = 5e-10_f32;
+                let tiny_cands = super::lanes::Obstacles::new(&tiny_obs, [tiny_r]);
+                let tiny_wrap = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(1.05e-8, 1.01e-8),
+                        b: p(1.01e-8, 1.04e-8),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(1.01e-8, 1.04e-8),
+                        b: p(0.5e-8, 0.99e-8),
+                        is_riser: false,
+                    },
+                ];
+                assert!(tiny_box.push_out_xz(tiny_wrap[0].a, tiny_r).is_none());
+                let (out_tiny_r, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &tiny_wrap,
+                    p(0.5e-8, 0.99e-8),
+                    None,
+                    tiny_r,
+                    &tiny_cands,
+                    false,
+                );
+                assert!(
+                    out_tiny_r.x >= 1.045e-8,
+                    "tiny r=5e-10 2-leg cap wrap must clamp on +X side: out={out_tiny_r:?}"
+                );
+                assert!(tiny_box.push_out_xz(out_tiny_r, tiny_r).is_none());
+                assert!(
+                    tiny_box
+                        .blocked_interval_on_segment(tiny_wrap[0].a, out_tiny_r, tiny_r)
+                        .is_none()
+                );
+
+                // Pass 9 P2 #3: exact Shewchuk `Exp` `contains_open_xz_f64` at 1-ULP diagonal
+                // cylinder rim and rotated box face.
+                let infl_exact = (cyl.half_extents.x as f64) + (r as f64);
+                let diag = infl_exact / 2.0_f64.sqrt();
+                assert!(
+                    cyl.contains_open_xz_f64(diag.next_down(), diag.next_down(), r as f64),
+                    "exact Exp contains_open_xz_f64 must include 1-ULP inside diagonal cylinder rim"
+                );
+                assert!(
+                    !cyl.contains_open_xz_f64(diag.next_up(), diag.next_up(), r as f64),
+                    "exact Exp contains_open_xz_f64 must exclude 1-ULP outside diagonal cylinder rim"
+                );
+                let rot_wx = rot_sq_box.axis_z.x as f64;
+                let rot_wz = rot_sq_box.axis_z.z as f64;
+                let t_face = 0.5_f64 / (rot_wx * rot_wx + rot_wz * rot_wz);
+                assert!(
+                    rot_sq_box.contains_open_xz_f64(
+                        t_face.next_down() * rot_wx,
+                        t_face.next_down() * rot_wz,
+                        0.0
+                    ),
+                    "exact Exp contains_open_xz_f64 must include 1-ULP inside rotated box face"
+                );
+                assert!(
+                    !rot_sq_box.contains_open_xz_f64(
+                        t_face.next_up() * rot_wx,
+                        t_face.next_up() * rot_wz,
+                        0.0
+                    ),
+                    "exact Exp contains_open_xz_f64 must exclude 1-ULP outside rotated box face"
+                );
+                let rot_face_pt = q45 * p(0.0, 0.5);
+                assert_eq!(
+                    rot_sq_box.contains_open_xz_f64(
+                        rot_face_pt.x as f64,
+                        rot_face_pt.z as f64,
+                        0.0
+                    ),
+                    rot_sq_box.push_out_xz(rot_face_pt, 0.0).is_some()
+                );
+
+                // Pass 10 P1-1 regressions: 2-leg vertical `y_lo`/`y_hi` ramp entry leveling off
+                // onto an exact `y == y_lo` or `y == y_hi` horizontal deck (`dy == 0.0` on
+                // `legs[1]`) must clamp strictly outside `[y_lo, y_hi]` for both cylinders and
+                // inflated box margins, while a purely horizontal step starting outside XZ on
+                // `y == y_lo` stays unclamped as a shallow near-side dip.
+                let wide_cyl_p10 = ObstacleFootprint::from_pose(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.5, 1.0, 0.5),
+                    false,
+                );
+                let wc_p10_obs = [wide_cyl_p10];
+                let wc_p10_cands = super::lanes::Obstacles::new(&wc_p10_obs, [r]);
+                for (label, obs_fp, cands, a0, mid, b1, expect_below) in [
+                    (
+                        "p10_cyl_y_lo_flat_deck",
+                        &wide_cyl_p10,
+                        &wc_p10_cands,
+                        Vec3::new(-0.50, -1.53125, 0.40),
+                        Vec3::new(-0.40, -1.50, 0.40),
+                        Vec3::new(-0.39, -1.50, 0.40),
+                        true,
+                    ),
+                    (
+                        "p10_cyl_y_hi_flat_deck",
+                        &wide_cyl_p10,
+                        &wc_p10_cands,
+                        Vec3::new(-0.50, 1.53125, 0.40),
+                        Vec3::new(-0.40, 1.50, 0.40),
+                        Vec3::new(-0.39, 1.50, 0.40),
+                        false,
+                    ),
+                    (
+                        "p10_box_margin_y_lo_flat_deck",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(-0.65, -1.55, 0.45),
+                        Vec3::new(-0.55, -1.50, 0.45),
+                        Vec3::new(-0.54, -1.50, 0.45),
+                        true,
+                    ),
+                    (
+                        "p10_box_margin_y_hi_flat_deck",
+                        &unit_sq_box,
+                        &usq_cands,
+                        Vec3::new(-0.65, 1.55, 0.45),
+                        Vec3::new(-0.55, 1.50, 0.45),
+                        Vec3::new(-0.54, 1.50, 0.45),
+                        false,
+                    ),
+                ] {
+                    assert!(obs_fp.push_out_xz(a0, r).is_none(), "{label}: start clear");
+                    let legs = [
+                        SurfaceLeg {
+                            poly: None,
+                            a: a0,
+                            b: mid,
+                            is_riser: false,
+                        },
+                        SurfaceLeg {
+                            poly: None,
+                            a: mid,
+                            b: b1,
+                            is_riser: false,
+                        },
+                    ];
+                    let (out, _) = super::clamp_surface_legs_by_obstacles(
+                        &quad, &legs, b1, None, r, cands, false,
+                    );
+                    if expect_below {
+                        assert!(
+                            out.y < -1.5,
+                            "{label}: flat-deck y_lo knee must clamp strictly below -1.5: out={out:?}"
+                        );
+                    } else {
+                        assert!(
+                            out.y > 1.5,
+                            "{label}: flat-deck y_hi knee must clamp strictly above +1.5: out={out:?}"
+                        );
+                    }
+                    assert!(obs_fp.push_out_xz(out, r).is_none());
+                    assert!(obs_fp.blocked_interval_on_segment(a0, out, r).is_none());
+                }
+
+                // Real 2-poly ramp-to-flat-deck `NavMesh` via `move_along_surface_traced`.
+                let ramp_to_flat = NavMesh::from_polys(
+                    vec![
+                        Vec3::new(-1.0, -1.6875, -1.0),
+                        Vec3::new(-1.0, -1.6875, 1.0),
+                        Vec3::new(-0.40, -1.50, 1.0),
+                        Vec3::new(-0.40, -1.50, -1.0),
+                        Vec3::new(1.0, -1.50, 1.0),
+                        Vec3::new(1.0, -1.50, -1.0),
+                    ],
+                    &[
+                        PolyInput::new(vec![0, 1, 2, 3]),
+                        PolyInput::new(vec![3, 2, 4, 5]),
+                    ],
+                )
+                .unwrap();
+                let start_rf = NavPoint {
+                    pos: Vec3::new(-0.50, -1.53125, 0.40),
+                    poly: 0,
+                    dist_sq: 0.0,
+                };
+                let mut rf_legs = Vec::new();
+                let rf_np = crate::query::move_along_surface_traced(
+                    &ramp_to_flat,
+                    start_rf,
+                    Vec3::new(-0.39, -1.50, 0.40),
+                    u32::MAX,
+                    &mut rf_legs,
+                )
+                .unwrap();
+                assert!(
+                    rf_legs.len() >= 2,
+                    "2-poly ramp-to-flat-deck move must emit >= 2 legs: {rf_legs:?}"
+                );
+                let (out_rf, _) = super::clamp_surface_legs_by_obstacles(
+                    &ramp_to_flat,
+                    &rf_legs,
+                    rf_np.pos,
+                    Some(rf_np),
+                    r,
+                    &wc_p10_cands,
+                    true,
+                );
+                assert!(
+                    out_rf.y < -1.5,
+                    "2-poly ramp-to-flat-deck move must clamp strictly below y_lo=-1.5: out={out_rf:?}"
+                );
+                assert!(wide_cyl_p10.push_out_xz(out_rf, r).is_none());
+                assert!(
+                    wide_cyl_p10
+                        .blocked_interval_on_segment(start_rf.pos, out_rf, r)
+                        .is_none()
+                );
+
+                // Control: horizontal 2-leg step entirely on `y == -1.50` starting outside XZ
+                // stays unclamped as a shallow near-side dip.
+                let flat_ctrl_legs = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-0.70, -1.50, 0.45),
+                        b: Vec3::new(-0.55, -1.50, 0.45),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-0.55, -1.50, 0.45),
+                        b: Vec3::new(-0.54, -1.50, 0.45),
+                        is_riser: false,
+                    },
+                ];
+                let (out_flat_ctrl, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &flat_ctrl_legs,
+                    Vec3::new(-0.54, -1.50, 0.45),
+                    None,
+                    r,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_flat_ctrl,
+                    Vec3::new(-0.54, -1.50, 0.45),
+                    "horizontal 2-leg step entirely on y==y_lo starting clear in XZ must remain unclamped: out={out_flat_ctrl:?}"
+                );
+
+                // Pass 10 P2-1 control: 2-leg `r == 0.0` `+Z` approach dipping shallowly into `+Z`
+                // stays unclamped (`is_far_box` reuses `corner_r0_normal` instead of X tie-break).
+                let r0_2leg_z_shallow = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.75),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.49, 0.499),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_zs, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_2leg_z_shallow,
+                    p(0.49, 0.499),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_r0_zs,
+                    p(0.49, 0.499),
+                    "2-leg r==0 +Z approach dipping shallowly into +Z must remain unclamped: out={out_r0_zs:?}"
+                );
+
+                // Pass 10 P2-2: `safe_start()` must check `is_clear_of_crossed(start_ref, snapped)`,
+                // rejecting a poly snap on the far side of a thin obstacle even when `push_out_xz == None`.
+                let far_poly = NavMesh::from_polys(
+                    vec![p(0.25, -1.0), p(0.25, 1.0), p(2.0, 1.0), p(2.0, -1.0)],
+                    &[PolyInput::new(vec![0, 1, 2, 3])],
+                )
+                .unwrap();
+                let straddle_legs = [SurfaceLeg {
+                    poly: Some(0),
+                    a: p(-0.25, 0.0),
+                    b: p(0.25, 0.0),
+                    is_riser: false,
+                }];
+                let (out_straddle, out_straddle_np) = super::clamp_surface_legs_by_obstacles(
+                    &far_poly,
+                    &straddle_legs,
+                    p(0.25, 0.0),
+                    Some(NavPoint {
+                        pos: p(0.25, 0.0),
+                        poly: 0,
+                        dist_sq: 0.0,
+                    }),
+                    r,
+                    &cyl_cands,
+                    true,
+                );
+                assert_eq!(
+                    out_straddle,
+                    p(-0.25, 0.0),
+                    "safe_start must reject poly snap straddling crossed obstacle and fall back to start_ref: out={out_straddle:?}"
+                );
+                assert!(
+                    out_straddle_np.is_none(),
+                    "unsnapped safe_start fallback must return None NavPoint: {out_straddle_np:?}"
+                );
+
+                // Pass 11 P1-1 regressions: 3-leg `r == 0.0` exact-corner sequences with an
+                // intervening vertical riser or zero-length vertex-kiss leg must walk backward
+                // over contiguous zero-XZ legs to recover the true incoming `+Z` approach normal
+                // (clamping on `+Z`), while the symmetric `+X` stepped-riser control stays unclamped.
+                let r0_riser_z = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.50, 0.0, 0.75),
+                        b: Vec3::new(0.50, 0.0, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.50, 0.0, 0.50),
+                        b: Vec3::new(0.50, 0.1, 0.50),
+                        is_riser: true,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.50, 0.1, 0.50),
+                        b: Vec3::new(0.49, 0.1, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_rz, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_riser_z,
+                    Vec3::new(0.49, 0.1, 0.49),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_r0_rz.z >= 0.50,
+                    "3-leg r==0 stepped-riser +Z corner approach must clamp on +Z side: out={out_r0_rz:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_r0_rz, 0.0).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(r0_riser_z[0].a, out_r0_rz, 0.0)
+                        .is_none()
+                );
+
+                let r0_kiss_z = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.75),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.50, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: p(0.50, 0.50),
+                        b: p(0.49, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_kz, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_kiss_z,
+                    p(0.49, 0.49),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert!(
+                    out_r0_kz.z >= 0.50,
+                    "3-leg r==0 zero-length kiss +Z corner approach must clamp on +Z side: out={out_r0_kz:?}"
+                );
+                assert!(unit_sq_box.push_out_xz(out_r0_kz, 0.0).is_none());
+                assert!(
+                    unit_sq_box
+                        .blocked_interval_on_segment(r0_kiss_z[0].a, out_r0_kz, 0.0)
+                        .is_none()
+                );
+
+                let r0_riser_x = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.75, 0.0, 0.50),
+                        b: Vec3::new(0.50, 0.0, 0.50),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.50, 0.0, 0.50),
+                        b: Vec3::new(0.50, 0.1, 0.50),
+                        is_riser: true,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(0.50, 0.1, 0.50),
+                        b: Vec3::new(0.49, 0.1, 0.49),
+                        is_riser: false,
+                    },
+                ];
+                let (out_r0_rx, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &r0_riser_x,
+                    Vec3::new(0.49, 0.1, 0.49),
+                    None,
+                    0.0,
+                    &usq_cands,
+                    false,
+                );
+                assert_eq!(
+                    out_r0_rx,
+                    Vec3::new(0.49, 0.1, 0.49),
+                    "3-leg r==0 stepped-riser +X corner approach matching +X normal must remain unclamped: out={out_r0_rx:?}"
+                );
+
+                // Pass 11 P2-3: 10 m ramp-to-flat-deck knee at exact `y == y_lo = -1.50` backs off
+                // smoothly along `legs[k_best - 1]` right below the knee instead of rewinding 10 m.
+                let long_ramp_knee = [
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-10.0, -1.55, 0.40),
+                        b: Vec3::new(-0.40, -1.50, 0.40),
+                        is_riser: false,
+                    },
+                    SurfaceLeg {
+                        poly: None,
+                        a: Vec3::new(-0.40, -1.50, 0.40),
+                        b: Vec3::new(-0.39, -1.50, 0.40),
+                        is_riser: false,
+                    },
+                ];
+                let (out_long_knee, _) = super::clamp_surface_legs_by_obstacles(
+                    &quad,
+                    &long_ramp_knee,
+                    Vec3::new(-0.39, -1.50, 0.40),
+                    None,
+                    r,
+                    &wc_p10_cands,
+                    false,
+                );
+                assert!(
+                    out_long_knee.y < -1.5 && out_long_knee.x > -0.50 && out_long_knee.x <= -0.40,
+                    "10 m ramp-to-flat-deck knee must stop just below knee rather than rewinding 10 m: out={out_long_knee:?}"
+                );
+                assert!(wide_cyl_p10.push_out_xz(out_long_knee, r).is_none());
+                assert!(
+                    wide_cyl_p10
+                        .blocked_interval_on_segment(long_ramp_knee[0].a, out_long_knee, r)
+                        .is_none()
+                );
+            }
+        }
+
+        // 4. Multi-leg slanted-wall rebound inside far half-space & earliest-of-two obstacles.
+        {
+            let legs = [
+                SurfaceLeg {
+                    poly: Some(0),
+                    a: p(-0.25, 0.0),
+                    b: p(0.05, 0.0),
+                    is_riser: false,
+                },
+                SurfaceLeg {
+                    poly: Some(0),
+                    a: p(0.05, 0.0),
+                    b: p(-0.02, 0.12),
+                    is_riser: false,
+                },
+            ];
+            let (out, _) = super::clamp_surface_legs_by_obstacles(
+                &quad,
+                &legs,
+                p(-0.02, 0.12),
+                None,
+                r,
+                &cyl_cands,
+                false,
+            );
+            assert!(
+                out.x <= -0.15 + 1e-5,
+                "wall rebound after crossing far half-space must still clamp at entry: {out:?}"
+            );
+            assert!(cyl.push_out_xz(out, r).is_none());
+            assert!(cyl.blocked_interval_on_segment(legs[0].a, out, r).is_none());
+
+            let obs_pair = [
+                ObstacleFootprint::from_pose(
+                    p(2.0, 0.0),
+                    Quat::IDENTITY,
+                    ObstacleShape::Cylinder,
+                    Vec3::new(0.05, 1.0, 0.05),
+                    false,
+                ),
+                cyl,
+            ];
+            let pair_cands = super::lanes::Obstacles::new(&obs_pair, [0.1]);
+            let legs = [SurfaceLeg {
+                poly: Some(0),
+                a: p(-0.25, 0.0),
+                b: p(3.0, 0.0),
+                is_riser: false,
+            }];
+            let (out, _) = super::clamp_surface_legs_by_obstacles(
+                &quad,
+                &legs,
+                p(3.0, 0.0),
+                None,
+                r,
+                &pair_cands,
+                false,
+            );
+            assert!(
+                out.x <= -0.15 + 1e-5,
+                "must stop at earliest crossed obstacle regardless of obstacle order: {out:?}"
+            );
+            assert!(obs_pair[1].push_out_xz(out, r).is_none());
+            assert!(
+                obs_pair[1]
+                    .blocked_interval_on_segment(legs[0].a, out, r)
+                    .is_none()
             );
         }
     }
