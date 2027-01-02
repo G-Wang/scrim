@@ -116,6 +116,19 @@ fn build_grid_frame(
     Ok(f)
 }
 
+fn collect_world_aabb_bits(prepared: &PreparedFrame<'_>) -> Result<Vec<[[u32; 3]; 2]>, Error> {
+    prepared
+        .frame()
+        .instances
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| {
+            let a = prepared.instance_world_aabb(i, inst)?;
+            Ok([a.min, a.max].map(|v| v.to_array().map(f32::to_bits)))
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Error> {
     for pattern in [
         WeightPattern::UniformTwoBone,
@@ -139,6 +152,8 @@ fn main() -> Result<(), Error> {
             println!(
                 "{}",
                 serde_json::json!({
+                    "mode": "serial_small",
+                    "workers": 1,
                     "pattern": pattern.name(),
                     "vertices": 160 * 160,
                     "actors": 8,
@@ -152,6 +167,64 @@ fn main() -> Result<(), Error> {
                     "normal_cofactor_fallbacks": last_stats.normal_cofactor_fallbacks,
                 })
             );
+        }
+    }
+
+    // Crowd scaling sweep (#354): compare serial (workers=1) vs bounded parallel (workers=4)
+    // across both shared (distinct_palettes=1) and independent (distinct_palettes=160) poses,
+    // verifying bit-exact AABB bits, PreparedSkinStats, and ir_hash with no timing assertions.
+    for pattern in [
+        WeightPattern::RigidBands,
+        WeightPattern::UniformTwoBone,
+        WeightPattern::SmoothFourBone,
+    ] {
+        for distinct_palettes in [1u64, 160] {
+            let f = build_grid_frame(160, 160, distinct_palettes, pattern)?;
+            let baseline = PreparedFrame::prepare(&f)?;
+            let expected_bits = collect_world_aabb_bits(&baseline)?;
+            let expected_stats = baseline.skin_stats();
+            let expected_ir = baseline.ir_hash();
+
+            let mut samples = [Vec::with_capacity(17), Vec::with_capacity(17)];
+            for iter in 0..20usize {
+                for lane in [iter % 2, 1 - iter % 2] {
+                    let workers = if lane == 0 { 1 } else { 4 };
+                    let sw = StopWatch::start();
+                    let prepared =
+                        PreparedFrame::prepare_with_workers(std::hint::black_box(&f), workers)?;
+                    let bits = collect_world_aabb_bits(&prepared)?;
+                    let elapsed = sw.elapsed_ms();
+                    assert_eq!(bits, expected_bits);
+                    assert_eq!(prepared.skin_stats(), expected_stats);
+                    assert_eq!(prepared.ir_hash(), expected_ir);
+                    if iter >= 3 {
+                        samples[lane].push(elapsed);
+                    }
+                }
+            }
+            for s in &mut samples {
+                s.sort_by(|a, b| a.total_cmp(b));
+            }
+            for (lane, workers) in [(0usize, 1usize), (1, 4)] {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "mode": "crowd_workers",
+                        "workers": workers,
+                        "pattern": pattern.name(),
+                        "vertices": 160 * 160,
+                        "actors": 160,
+                        "distinct_palettes": distinct_palettes,
+                        "ir": expected_ir,
+                        "median_ms": (samples[lane][8] * 1000.0).round() / 1000.0,
+                        "p95_ms": (samples[lane][15] * 1000.0).round() / 1000.0,
+                        "distinct_posed_pairs": expected_stats.distinct_posed_pairs,
+                        "posed_vertices_walked": expected_stats.posed_vertices_walked,
+                        "influence_blends_computed": expected_stats.influence_blends_computed,
+                        "normal_cofactor_fallbacks": expected_stats.normal_cofactor_fallbacks,
+                    })
+                );
+            }
         }
     }
     Ok(())
