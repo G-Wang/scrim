@@ -693,6 +693,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::nav_nearest_clear_point_hash".to_string(),
         case_m8_nav_nearest_clear_point_hash(),
     );
+    cases.insert(
+        "m8::nav_local_filter_hash".to_string(),
+        case_m8_nav_local_filter_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -13125,6 +13129,77 @@ fn case_m8_nav_nearest_clear_point_hash() -> u64 {
     h.finish()
 }
 
+/// Two walkers on the same polygon, opposite outcomes at the same local obstacle.
+fn case_m8_nav_local_filter_hash() -> u64 {
+    use scrim_nav::{NavAgent, NavLocalFilter, NavMesh, NavObstacle, NavTelemetry, PolyInput};
+
+    let mut app = App::new();
+    app.tick_hz = 30;
+    app.component::<NavLocalFilter>();
+    app.plugin(&scrim_nav::PLUGIN);
+    let p = |x, z| Vec3::new(x, 0., z);
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_local_filter_hash");
+    for blocked in [0, 1] {
+        let mut sim = app.build(&Config::default()).unwrap();
+        let mesh = NavMesh::from_polys(
+            vec![p(-8., -8.), p(-8., 8.), p(8., 8.), p(8., -8.)],
+            &[PolyInput::new(vec![0, 1, 2, 3])],
+        )
+        .unwrap();
+        sim.world.try_opaque_mut::<NavMesh>().unwrap().replace(mesh);
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut barrier = NavObstacle::cuboid(0.25, 1., 4.);
+        barrier.blocks_path = false;
+        sim.world.insert(gate, barrier);
+        sim.world.insert(
+            gate,
+            NavLocalFilter {
+                affected_groups: 1 << (31 * blocked),
+                ..Default::default()
+            },
+        );
+        let walkers = [(0, -2.), (31, 2.)].map(|(agent_group, z)| {
+            let e = sim.world.spawn();
+            sim.world.insert(e, Transform::from_translation(p(-4., z)));
+            sim.world
+                .insert(e, NavAgent::new(0.34, 2.).with_target(p(4., z)));
+            sim.world.insert(
+                e,
+                NavLocalFilter {
+                    agent_group,
+                    ..Default::default()
+                },
+            );
+            e
+        });
+        let positions = |s: &scrim_core::Sim| {
+            let xf = s.world.column::<Transform>();
+            walkers.map(|e| xf.get(e).unwrap().translation.x)
+        };
+        sim.steps(61).unwrap();
+        assert!(positions(&sim)[1 - blocked].abs() < 0.05);
+        let mut replay = app.build(&Config::default()).unwrap();
+        replay.restore(&sim.snapshot()).unwrap();
+        h.write_str(&sim.hash().unwrap());
+        sim.steps(29).unwrap();
+        replay.steps(29).unwrap();
+        assert_eq!(sim.hash().unwrap(), replay.hash().unwrap());
+        assert!(positions(&sim)[blocked] < -0.58);
+        assert!(positions(&sim)[1 - blocked] > 1.9);
+        assert_eq!(
+            sim.world
+                .try_resource::<NavTelemetry>()
+                .unwrap()
+                .peak_agent_overlap,
+            0.
+        );
+        h.write_str(&sim.hash().unwrap());
+    }
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -13578,7 +13653,11 @@ mod tests {
             report.cases.get("m8::nav_nearest_clear_point_hash"),
             Some(&0x479a_a7b1_4365_a578)
         );
-        assert_eq!(report.aggregate_hash, 0xea98_0329_75a6_6881);
+        assert_eq!(
+            report.cases.get("m8::nav_local_filter_hash"),
+            Some(&0xa0fe_8b1b_1eb6_62af)
+        );
+        assert_eq!(report.aggregate_hash, 0x45ff_bb23_76ce_8442);
     }
 
     #[test]

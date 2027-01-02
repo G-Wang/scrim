@@ -2,6 +2,7 @@
 //! reciprocal predictive local avoidance, dynamic obstacle avoidance, surface-clamped
 //! integration, and true post-step overlap telemetry.
 
+mod groups;
 mod lanes;
 use lanes::Obstacles;
 
@@ -4792,6 +4793,11 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
 
     let cfg = ctx.res::<NavConfig>()?.clone();
     cfg.validate()?;
+    let filters = ctx
+        .can_read::<crate::NavLocalFilter>()
+        .then(|| ctx.read::<crate::NavLocalFilter>())
+        .transpose()?;
+    let mut groups = groups::Groups::new(filters.as_deref())?;
 
     // Navigation reads one immutable mesh for the entire planning and movement pass.
     let mesh = ctx.opaque::<NavMesh>()?;
@@ -4873,7 +4879,25 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
     let mesh_ver = mesh.version();
     let n_agents = agents.len();
 
-    let candidates = Obstacles::new(&obs_footprints, agents.iter().map(|a| a.agent.radius));
+    // A* and its diagnostic indices always use the original canonical list.
+    // Use the same per-agent subset for every local decision, including telemetry.
+    groups.prepare(&agents, &obstacles);
+    // Charge the sparse-index threshold only to agents using that list.
+    let scan = |items, slot| {
+        let radii = agents
+            .iter()
+            .filter(|a| groups.slot(a.entity) == slot)
+            .map(|a| a.agent.radius);
+        Obstacles::new(items, radii)
+    };
+    let all = scan(&obs_footprints, None);
+    let subsets: Vec<_> = groups
+        .subsets
+        .iter()
+        .enumerate()
+        .map(|(i, items)| scan(items, Some(i)))
+        .collect();
+    let local = |e| groups.slot(e).map_or(&all, |i| &subsets[i]);
 
     // 3a. Lifecycle transitions, arrival / arrival-hysteresis checks, and repath eligibility.
     #[derive(Clone, Copy)]
@@ -5099,7 +5123,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                                 && ((aw.pos.y - last_wp.y).abs() <= vert_tol
                                     || (vertical_locked && dist_last <= steer_eps));
                             let occluded_rim = occluded_by_same_obstacle(
-                                &obs_footprints,
+                                local(aw.entity).items,
                                 last_wp,
                                 aw.pos,
                                 aw.agent.radius,
@@ -5508,7 +5532,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 };
             let at_occluded_rim = aw.agent.status == NavAgentStatus::Blocked
                 && is_last
-                && occluded_by_same_obstacle(&obs_footprints, wp, aw.pos, aw.agent.radius);
+                && occluded_by_same_obstacle(local(aw.entity).items, wp, aw.pos, aw.agent.radius);
             if (aw.agent.status == NavAgentStatus::Blocked
                 && steering_to_final
                 && dist_wp <= hold_tol
@@ -5574,7 +5598,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                         &agents,
                         &stationary_flags,
                         &mesh,
-                        &obs_footprints,
+                        local(agents[i].entity).items,
                         &cfg,
                         dt,
                     )?
@@ -5592,6 +5616,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         for _ in 0..avoidance_passes {
             for i in 0..n_agents {
                 let ai = &agents[i];
+                let candidates = local(ai.entity);
                 let is_stopping = ai.agent.status == NavAgentStatus::Stopping;
                 if !matches!(
                     ai.agent.status,
@@ -6030,6 +6055,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     exact_micro_snap = Some((last_wp, target, v_tol));
                 }
             }
+            let candidates = local(aw.entity);
             let (moved_pos, moved_np) = if cfg.snap_to_surface && !mesh.is_empty() {
                 if let Some(start_np) =
                     nearest_point(&mesh, aw.pos, cfg.max_vertical_snap, aw.agent.mask)?
@@ -6086,7 +6112,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 moved_pos,
                 aw.agent.radius,
                 aw.agent.mask,
-                &candidates,
+                candidates,
                 cfg.snap_to_surface,
             )?;
             aw.pos = final_pos;
@@ -6155,7 +6181,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     next_p,
                     aw.agent.radius,
                     aw.agent.mask,
-                    &candidates,
+                    local(aw.entity),
                     cfg.snap_to_surface,
                 )?;
                 aw.pos = final_p;
@@ -6229,7 +6255,12 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                     && aw.agent.velocity != Vec3::ZERO
                     && dist_last >= old_dist_last - step_len * 0.25;
                 let occluded_at_rim = on_last_wp
-                    && occluded_by_same_obstacle(&obs_footprints, last_wp, aw.pos, aw.agent.radius)
+                    && occluded_by_same_obstacle(
+                        local(aw.entity).items,
+                        last_wp,
+                        aw.pos,
+                        aw.agent.radius,
+                    )
                     && dist_sq_xz(aw.pos, last_wp) >= dist_sq_xz(aw.old_pos, last_wp) - 1e-4;
                 if aw.agent.status == NavAgentStatus::Moving
                     && (reached_snapped_boundary || stalled_at_boundary_wall || occluded_at_rim)
@@ -6262,7 +6293,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
         }
     }
 
-    // Measure true post-step horizontal overlap across all peer pairs and active obstacles.
+    // Measure post-step overlap across all peers and affected obstacle pairs.
     let mut max_overlap = 0.0_f32;
     for i in 0..agents.len() {
         for j in (i + 1)..agents.len() {
@@ -6275,7 +6306,7 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                 max_overlap = dmath::max(max_overlap, sep - d);
             }
         }
-        candidates.visit(agents[i].pos, None, agents[i].agent.radius, |obs| {
+        local(agents[i].entity).visit(agents[i].pos, None, agents[i].agent.radius, |obs| {
             if let Some((_, pen)) = obs.push_out_xz(agents[i].pos, agents[i].agent.radius) {
                 max_overlap = dmath::max(max_overlap, pen);
             }

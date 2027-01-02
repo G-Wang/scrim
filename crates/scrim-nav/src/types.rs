@@ -296,10 +296,32 @@ impl NavAgent {
 }
 
 reflect! {
+    /// Optional group filter for local-only obstacles. Register with
+    /// `app.component::<NavLocalFilter>()` alongside [`crate::PLUGIN`].
+    ///
+    /// A local obstacle affects an agent when `affected_groups & (1 << agent_group) != 0`.
+    /// Missing components use the defaults below. Only the agent field is used for
+    /// [`NavAgent`], only the obstacle field for [`NavObstacle`]. An entity with
+    /// both roles can contact its own obstacle. Clear its group bit to exclude that group.
+    /// This does not filter peers, path-blocking obstacles, polygon masks or path queries.
+    ///
+    /// Agents that see the same obstacles share one scan. Each distinct filtered
+    /// set in use costs a temporary copy of its visible footprints (at most 32 sets).
+    pub struct NavLocalFilter {
+        /// Group number of this agent, not a bitmask.
+        pub agent_group: u32 [0..=31] = 0,
+        /// Agent group bits affected by this obstacle when `blocks_path == false`.
+        /// Zero excludes all agents from local response and overlap measurement.
+        pub affected_groups: u32 = 0xffff_ffff,
+    }
+}
+
+reflect! {
     /// Dynamic runtime obstacle component paired with [`Transform`].
     ///
     /// When `enabled == true`, agents steer around the obstacle footprint and (if `blocks_path == true`)
     /// A* treats portals occluded by the obstacle as blocked, automatically routing around it.
+    /// For local-only obstacles (`blocks_path == false`), see [`NavLocalFilter`].
     pub struct NavObstacle {
         /// Cylindrical or oriented-box footprint shape.
         pub kind: ObstacleShape = ObstacleShape::Cylinder,
@@ -421,7 +443,7 @@ reflect! {
         pub paths_computed: u64 = 0,
         /// Number of enabled [`NavObstacle`] entities on the latest tick.
         pub active_obstacles: u32 = 0,
-        /// True post-step worst horizontal overlap (`m`) on the latest tick across agent-agent and agent-obstacle pairs.
+        /// Worst post-step horizontal overlap (`m`) across peers and affected agent-obstacle pairs.
         pub max_agent_overlap: f32 ["m"] = 0.0,
         /// Historical peak post-step horizontal overlap (`m`) observed across all stepped ticks (asserted by `nav::no_overlap`).
         pub peak_agent_overlap: f32 ["m"] = 0.0,

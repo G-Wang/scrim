@@ -8,7 +8,7 @@
 //! - All math flows strictly through `scrim-math` (`dmath`, `spatial`, scalar
 //!   `glam`) under the workspace `clippy.toml` bans.
 //! - **Reflected ECS types ([`types`]):** [`NavAgent`], [`NavAgentStatus`],
-//!   [`NavObstacle`], [`ObstacleShape`], [`NavConfig`], [`NavTelemetry`],
+//!   [`NavObstacle`], [`NavLocalFilter`] (opt-in), [`ObstacleShape`], [`NavConfig`], [`NavTelemetry`],
 //!   [`NavEvent`], and [`NavEventKind`] — all inspectable via `scrim describe`,
 //!   overridable via `[sim.set]`, and snapshot/diff safe.
 //! - **Snapshot-persisted 3D NavMesh ([`mesh`]):** Stored in Scrim's opaque
@@ -72,7 +72,7 @@ pub use trace::{
 };
 pub use types::{
     MAX_AGENT_PATH_LEN, MAX_NAV_COORD, NavAgent, NavAgentStatus, NavConfig, NavEvent, NavEventKind,
-    NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform,
+    NavLocalFilter, NavObstacle, NavTelemetry, ObstacleShape, validate_nav_transform,
 };
 
 use scrim_core::{App, Assertion, Entity, Error, Plugin, Sim, Transform, Value};
@@ -262,6 +262,7 @@ fn build_plugin(app: &mut App) {
         .doc("deterministic navmesh pathfinding, dynamic obstacle replanning, and local avoidance tick")
         .reads::<NavConfig>()
         .reads::<NavObstacle>()
+        .reads_if_registered::<NavLocalFilter>()
         .reads_opaque::<NavMesh>()
         .writes::<Transform>()
         .writes::<NavAgent>()

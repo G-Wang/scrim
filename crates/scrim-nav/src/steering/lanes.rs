@@ -57,7 +57,7 @@ impl Block {
 }
 
 pub(super) struct Obstacles<'a> {
-    items: &'a [ObstacleFootprint],
+    pub(super) items: &'a [ObstacleFootprint],
     index: Vec<Block>,
 }
 

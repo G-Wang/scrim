@@ -138,7 +138,7 @@ Pure headless simulation crates (`wasm32`-clean, zero mutual domain dependencies
 | [`examples/sandbox`](examples/sandbox) | Zero-asset 3D courtyard showcase (`scrim-sandbox`) with clean and planted-bug scenarios | Demonstrates full `sim -> view` + visual invariant closed loop |
 | [`examples/outside`](examples/outside) | Standalone out-of-tree game workspace (`outpost-scrim`), excluded from root workspace | Proves external games build, lint, and delegate via bare `scrim` |
 | [`examples/web-three`](examples/web-three) | Optional zero-bundler Three.js `Frame` viewer + excluded `wasm32-unknown-unknown` `cdylib` (`examples/web-three/wasm`) | Zero JS/Node deps in core workspace, zero WASM host imports, replay parity |
-| [`xtask`](xtask) | Unified workspace gate (`verify`, `wasm-check`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + 62-case canonical determinism digest verification |
+| [`xtask`](xtask) | Unified workspace gate (`verify`, `wasm-check`, `ip-check`, `hash`, `hash-diff`) | Clean-room checks + 64-case canonical determinism digest verification |
 
 ## Quickstart
 
@@ -188,8 +188,11 @@ cargo run --locked -p scrim-sandbox -- clip examples/sandbox/scenarios/courtyard
 cargo test --manifest-path examples/outside/Cargo.toml --locked
 cargo run --locked -p scrim -- test examples/outside/scenarios/smoke.toml
 
-# 5. Emit canonical cross-architecture determinism hashes (62 cases)
+# 5. Emit canonical cross-architecture determinism hashes (64 cases)
 cargo xtask hash --out .scrim-out/hashes.json
+
+# 6. Let one agent cross a local obstacle while another avoids it (NavLocalFilter)
+cargo test --locked -p scrim-nav --test local_filters
 ```
 
 ### For Coding Agents
@@ -206,7 +209,7 @@ cargo xtask hash --out .scrim-out/hashes.json
 | **M4 & M7c** | `scrim-render` PBR v2 (HDR post-FX, 4× MSAA, CSM & sun light filters, LTC area lights, planar reflections, octahedral probes, Beer–Lambert HDR refraction, `SurfaceShader`, `SurfaceFieldConfig`, lightmaps, L1 irradiance, pixel picking) | Headless Lavapipe + real-GPU visual & telemetry gates, `downlevel_defaults()` budget tests | Done |
 | **M5a–M6b** | Clean-room deterministic simulation domains: `scrim-physics`, `scrim-nav`, `scrim-anim`, `scrim-stream`, `scrim-audio`, `scrim-ui` | Domain test suites, opaque/checkpoint snapshot parity, cross-OS hash gate | Done |
 | **M7a–M7b** | Declarative TOML scenes & prefabs, live loopback JSON-RPC / MCP control (`--serve`, `--mcp`), and optional zero-bundler `examples/web-three` WASM/Three.js viewer | Atomic scene & control tests, zero-import WASM ABI & replay hash parity | Done |
-| **M8** | `scrim-gltf` importer, DQS/soft-tissue/contact shading, `scrim-platform` desktop host, `scrim-render-ir` extraction, `scrim-render` pass split, opt-in Tier-3 `scrim-kit` | 62-case CPU determinism goldens (`dev == release` & cross-arch via CI), isolated feature-matrix builds | Done |
+| **M8** | `scrim-gltf` importer, DQS/soft-tissue/contact shading, `scrim-platform` desktop host, `scrim-render-ir` extraction, `scrim-render` pass split, opt-in Tier-3 `scrim-kit` | 64-case CPU determinism goldens (`dev == release` & cross-arch via CI), isolated feature-matrix builds | Done |
 | **Pre-`1.0`** | Real-game dogfooding stabilization, Vulkan/Metal/DX12 parity hardening, Tier-3 `scrim-kit` ergonomics, and proof-guided performance work | Adversarial review gate + local full `cargo xtask verify` & paired benchmarks | In Progress |
 
 ## Documentation
