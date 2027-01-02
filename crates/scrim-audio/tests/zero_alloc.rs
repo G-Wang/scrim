@@ -197,13 +197,13 @@ fn steady_state_mix_block_performs_zero_heap_allocations() {
     // (will emit Clipped during mixing), plus force a steal to create a live DeclickTail.
     let mut oneshot = Cue::new(4);
     oneshot.gain = 0.2;
-    oneshot.priority = 240;
+    oneshot.priority = Some(240);
     oneshot.looping = Some(false);
     state.play(&oneshot).unwrap().unwrap();
 
     let mut loud = Cue::new(1);
     loud.gain = 3.0;
-    loud.priority = 250;
+    loud.priority = Some(250);
     loud.looping = Some(true);
     let loud_vh = state.play(&loud).unwrap().unwrap();
     let _ = state.drain_events();
@@ -212,7 +212,7 @@ fn steady_state_mix_block_performs_zero_heap_allocations() {
     state.config.max_voices = state.active_voice_count();
     let mut stealer = Cue::new(1);
     stealer.gain = 0.05;
-    stealer.priority = 255;
+    stealer.priority = Some(255);
     stealer.looping = Some(true);
     state.play(&stealer).unwrap().unwrap();
     let _ = state.drain_events();
@@ -511,15 +511,10 @@ fn issue_325_audio_state_play_never_clones_pcm_buffer_across_all_paths() {
             ..ClipMeta::default()
         },
         &|st, cid| {
-            let mut hi = Cue::new(cid);
-            hi.priority = 200;
+            let hi = Cue::new(cid).with_priority(200);
             assert!(st.play(&hi).unwrap().is_some());
         },
-        &|cid| {
-            let mut lo = Cue::new(cid);
-            lo.priority = 100;
-            lo
-        },
+        &|cid| Cue::new(cid).with_priority(100),
         DropReason::ClipCap,
     );
 
@@ -529,19 +524,14 @@ fn issue_325_audio_state_play_never_clones_pcm_buffer_across_all_paths() {
             ClipMeta::default(),
             &|st, cid| {
                 st.config.max_voices = 2;
-                let mut hi = Cue::new(cid);
-                hi.priority = 200;
+                let hi = Cue::new(cid).with_priority(200);
                 assert!(st.play(&hi).unwrap().is_some());
                 assert!(st.play(&hi).unwrap().is_some());
                 if lowered {
                     st.config.max_voices = 1;
                 }
             },
-            &|cid| {
-                let mut lo = Cue::new(cid);
-                lo.priority = 100;
-                lo
-            },
+            &|cid| Cue::new(cid).with_priority(100),
             DropReason::BusOrVoiceCap,
         );
     }
@@ -553,19 +543,14 @@ fn issue_325_audio_state_play_never_clones_pcm_buffer_across_all_paths() {
             &|st, cid| {
                 st.config.max_voices = 8;
                 st.config.sfx_max_voices = 2;
-                let mut hi = Cue::new(cid);
-                hi.priority = 200;
+                let hi = Cue::new(cid).with_priority(200);
                 assert!(st.play(&hi).unwrap().is_some());
                 assert!(st.play(&hi).unwrap().is_some());
                 if lowered {
                     st.config.sfx_max_voices = 1;
                 }
             },
-            &|cid| {
-                let mut lo = Cue::new(cid);
-                lo.priority = 100;
-                lo
-            },
+            &|cid| Cue::new(cid).with_priority(100),
             DropReason::BusOrVoiceCap,
         );
     }
@@ -611,8 +596,7 @@ fn issue_325_audio_state_play_never_clones_pcm_buffer_across_all_paths() {
                 },
             )
             .unwrap();
-        let mut cue_low = Cue::new(99);
-        cue_low.priority = 10;
+        let mut cue_low = Cue::new(99).with_priority(10);
         cue_low.fade_in_s = 0.0;
         let stats = measure_alloc_stats(|| {
             let vh = st.play(std::hint::black_box(&cue_low)).unwrap().unwrap();
@@ -658,10 +642,8 @@ fn issue_325_audio_state_play_never_clones_pcm_buffer_across_all_paths() {
     let live_snap = live.to_bytes();
     assert_eq!(AudioState::from_bytes(&live_snap).unwrap(), live);
 
-    let mut cue_low = Cue::new(99);
-    cue_low.priority = 10;
-    let mut cue_high = Cue::new(99);
-    cue_high.priority = 200;
+    let cue_low = Cue::new(99).with_priority(10);
+    let cue_high = Cue::new(99).with_priority(200);
     let steady_admit_and_steal = measure_alloc_stats(|| {
         let vh2 = live.play(std::hint::black_box(&cue_low)).unwrap().unwrap();
         assert_eq!(vh2.slot, 1);

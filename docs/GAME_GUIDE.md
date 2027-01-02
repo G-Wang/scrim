@@ -147,7 +147,11 @@ on each drain plus cumulative `blocks_read > 0` across the run. Reusing the same
 transient `TapRing` from sequence `0`, so the first post-restore drain captures
 every block mixed since restore without skipping or needing a manual reset.
 Try an impact, sustained rest and enough simultaneous
-hits to exhaust a voice budget. Check `audio::audible` alongside `audio::no_clip`
+hits to exhaust a voice budget. Register clip defaults once in `ClipMeta` (`bus`,
+`priority`, `looping`); `Cue::new` and `Cue::spatial` leave those fields `None`
+to inherit from `ClipMeta`, and `Cue::with_priority(p)` (or `Some(p)`) overrides
+priority for a single cue (`AudioEmitter` carries concrete component fields that
+override `ClipMeta`). Check `audio::audible` alongside `audio::no_clip`
 and inspect dropped and stolen voices. A silent mix can have perfect headroom.
 [Audio tests](../crates/scrim-audio/tests/audio_dsp_and_qa.rs) also restore a
 snapshot mid-voice and compare the continuation without opening an audio device.

@@ -195,7 +195,7 @@ fn build_emitter_cue(em: &AudioEmitter, pos: scrim_core::glam::Vec3) -> Cue {
         min_dist_m: em.min_dist_m,
         max_dist_m: em.max_dist_m,
         occlusion: em.occlusion,
-        priority: em.priority,
+        priority: Some(em.priority),
         looping: Some(em.looping),
         ..Cue::default()
     }

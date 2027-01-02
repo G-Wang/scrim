@@ -305,9 +305,16 @@ impl AudioEventKind {
 }
 
 /// Deterministic playback request submitted to [`AudioState`](crate::AudioState).
+///
+/// The optional fields [`bus`](Self::bus), [`priority`](Self::priority), and
+/// [`looping`](Self::looping) default to `None`, inheriting the clip's registered
+/// [`ClipMeta`](crate::ClipMeta) values at trigger time. Setting `Some(...)` overrides
+/// the registered clip default unambiguously for that cue (including `Some(128)` for
+/// `priority`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub clip_id: u32,
+    /// Optional bus override; `None` inherits [`ClipMeta::bus`](crate::ClipMeta::bus).
     pub bus: Option<AudioBus>,
     pub gain: f32,
     pub pitch: f32,
@@ -317,7 +324,13 @@ pub struct Cue {
     pub min_dist_m: f32,
     pub max_dist_m: f32,
     pub occlusion: f32,
-    pub priority: u8,
+    /// Optional voice-stealing priority override (`0..=255`, higher wins).
+    ///
+    /// `None` (the default on [`Cue::default`], [`Cue::new`], and [`Cue::spatial`])
+    /// inherits [`ClipMeta::priority`](crate::ClipMeta::priority) from the registered clip.
+    /// `Some(p)` overrides it for this cue, including `Some(128)`.
+    pub priority: Option<u8>,
+    /// Optional loop override; `None` inherits [`ClipMeta::looping`](crate::ClipMeta::looping).
     pub looping: Option<bool>,
     pub fade_in_s: f32,
     pub fade_out_s: f32,
@@ -336,7 +349,7 @@ impl Default for Cue {
             min_dist_m: 1.0,
             max_dist_m: 100.0,
             occlusion: 0.0,
-            priority: 128,
+            priority: None,
             looping: None,
             fade_in_s: 0.005,
             fade_out_s: 0.005,
@@ -345,7 +358,8 @@ impl Default for Cue {
 }
 
 impl Cue {
-    /// Creates a non-spatial cue for `clip_id` with default gain/pitch/pan.
+    /// Creates a non-spatial cue for `clip_id` with default gain/pitch/pan and
+    /// `bus`/`priority`/`looping` set to `None` (inheriting from [`ClipMeta`](crate::ClipMeta)).
     pub fn new(clip_id: u32) -> Self {
         Self {
             clip_id,
@@ -353,7 +367,8 @@ impl Cue {
         }
     }
 
-    /// Creates a spatial 3D cue at `position`.
+    /// Creates a spatial 3D cue at `position` with `bus`/`priority`/`looping` set to
+    /// `None` (inheriting from [`ClipMeta`](crate::ClipMeta)).
     pub fn spatial(clip_id: u32, position: Vec3) -> Self {
         Self {
             clip_id,
@@ -361,6 +376,14 @@ impl Cue {
             position,
             ..Self::default()
         }
+    }
+
+    /// Sets an explicit voice-stealing priority override (`Some(priority)`),
+    /// overriding [`ClipMeta::priority`](crate::ClipMeta::priority) for this cue.
+    #[inline]
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = Some(priority);
+        self
     }
 
     /// Validates that every numeric parameter in this cue is finite and in its
@@ -574,6 +597,12 @@ reflect! {
     /// soon as a free slot or strictly lower-priority victim is available within cull/cooldown/
     /// start budgets; non-looping emitters and non-loopable PCM clips stay silent after ending
     /// until `playing` cycles or `clip_id` changes.
+    ///
+    /// Because `AudioEmitter` stores concrete reflected fields (`bus`, `looping`, `priority`),
+    /// `step_audio` submits them as explicit `Some(...)` overrides on the underlying [`Cue`],
+    /// taking precedence over [`ClipMeta`](crate::ClipMeta) defaults. One-shot [`Cue::new`] and
+    /// [`Cue::spatial`] requests default `bus`, `looping`, and `priority` to `None` so they
+    /// inherit [`ClipMeta`] unless explicitly overridden.
     pub struct AudioEmitter {
         pub clip_id: u32 = 0,
         pub bus: AudioBus = AudioBus::Sfx,

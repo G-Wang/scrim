@@ -1125,6 +1125,7 @@ impl AudioState {
             return false;
         };
         let bus = cue.bus.unwrap_or(clip.meta.bus);
+        let priority = cue.priority.unwrap_or(clip.meta.priority);
 
         // 1. Spatial range cull
         if cue.spatial && clip.meta.cull_range_m > 0.0 {
@@ -1151,7 +1152,7 @@ impl AudioState {
         }
 
         // 4. Clip / bus / global caps: require a free slot or a strictly lower-priority victim
-        //    (`v.priority < cue.priority`) so equal-priority loops never thrash each other.
+        //    (`v.priority < priority`) so equal-priority loops never thrash each other.
         let clip_active = self
             .voices
             .iter()
@@ -1181,7 +1182,7 @@ impl AudioState {
             let clip_filter = if clip_full { Some(cue.clip_id) } else { None };
             self.voices.iter().any(|v| {
                 v.active
-                    && v.priority < cue.priority
+                    && v.priority < priority
                     && bus_filter.is_none_or(|b| v.bus == b)
                     && clip_filter.is_none_or(|cid| v.clip_id == cid)
             })
@@ -1193,6 +1194,12 @@ impl AudioState {
     /// Triggers a cue under full deterministic governance (finiteness, clip lookup,
     /// distance cull, cooldown, per-block start budget, per-clip cap, bus/global cap,
     /// priority-ranked voice stealing with 5 ms declick tail).
+    ///
+    /// Resolves `cue.bus`, `cue.priority`, and `cue.looping` by using the cue's explicit
+    /// `Some(...)` override when present and otherwise inheriting the registered
+    /// [`ClipMeta`](crate::ClipMeta) defaults (`bus`, `priority`, `looping`). Under a full
+    /// voice cap, an incoming cue may steal an eligible active voice with
+    /// `victim.priority <= incoming_priority` and never steals a strictly higher-priority voice.
     ///
     /// Copies only [`ClipMeta`](crate::ClipMeta) and optional procedural
     /// [`AdsrEnv`](crate::AdsrEnv) parameters from [`AudioBank`] without cloning
@@ -1238,7 +1245,7 @@ impl AudioState {
         };
 
         let bus = cue.bus.unwrap_or(clip_meta.bus);
-        let priority = cue.priority;
+        let priority = cue.priority.unwrap_or(clip_meta.priority);
         let looping = cue.looping.unwrap_or(clip_meta.looping);
 
         // 1. Spatial range cull
@@ -3635,8 +3642,7 @@ mod tests {
         // 1. At u64::MAX - 1, one final play succeeds with generation == u64::MAX - 1,
         //    advances next_generation to u64::MAX, and round-trips through SAUD cleanly.
         st.next_generation = u64::MAX - 1;
-        let mut low = Cue::new(1);
-        low.priority = 50;
+        let mut low = Cue::new(1).with_priority(50);
         low.looping = Some(true);
         let vh = st.play(&low).unwrap().expect("final generation plays");
         assert_eq!(vh.generation, u64::MAX - 1);
@@ -3649,8 +3655,7 @@ mod tests {
         // 2. At u64::MAX, a higher-priority cue that WOULD steal slot 0 fails with E-AUDIO
         //    BEFORE stealing the victim or mutating any stats, tails, or events.
         let before = st.clone();
-        let mut high = Cue::new(2);
-        high.priority = 250;
+        let high = Cue::new(2).with_priority(250);
         let err = st.play(&high).unwrap_err();
         assert_eq!(err.code, "E-AUDIO");
         assert!(err.message.contains("generation counter exhausted"));
@@ -3762,13 +3767,86 @@ mod tests {
         st.next_generation += 1;
         let _ = st.drain_events();
 
-        let mut high = Cue::new(4);
-        high.priority = 255;
+        let high = Cue::new(4).with_priority(255);
         assert!(st.play(&high).unwrap().is_none());
         let evs = st.drain_events();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, AudioEventKind::Dropped);
         assert_eq!(evs[0].drop_reason, DropReason::ClipCap);
         assert!(evs[0].detail.contains("exceed max_instances"));
+    }
+
+    #[test]
+    fn can_resume_cue_with_resolves_inherited_and_explicit_priority() {
+        let mut st = AudioState::new(353);
+        let cfg = AudioConfig {
+            max_voices: 1,
+            sfx_max_voices: 1,
+            ..AudioConfig::default()
+        };
+        st.set_config(cfg.clone()).unwrap();
+        let listener = Listener::default();
+        st.set_listener(listener).unwrap();
+
+        st.bank
+            .register_pcm(
+                ClipId(1),
+                "mid_holder",
+                SAMPLE_RATE_HZ,
+                vec![0.1; 480],
+                0,
+                480,
+                ClipMeta {
+                    priority: 150,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        st.bank
+            .register_pcm(
+                ClipId(2),
+                "high_meta",
+                SAMPLE_RATE_HZ,
+                vec![0.1; 480],
+                0,
+                480,
+                ClipMeta {
+                    priority: 220,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+        st.bank
+            .register_pcm(
+                ClipId(3),
+                "low_meta",
+                SAMPLE_RATE_HZ,
+                vec![0.1; 480],
+                0,
+                480,
+                ClipMeta {
+                    priority: 40,
+                    looping: true,
+                    ..ClipMeta::default()
+                },
+            )
+            .unwrap();
+
+        // Fill the lone voice slot with clip 1 at inherited priority 150.
+        let holder = st.play(&Cue::new(1)).unwrap().unwrap();
+        assert_eq!(st.voices[holder.slot as usize].priority, 150);
+
+        // Inherited priority 220 > 150 -> can resume.
+        assert!(st.can_resume_cue_with(&Cue::new(2), &cfg, &listener));
+        // Equal inherited priority 150 == 150 -> cannot resume (no equal-priority loop thrash).
+        assert!(!st.can_resume_cue_with(&Cue::new(1), &cfg, &listener));
+        // Inherited priority 40 < 150 -> cannot resume.
+        assert!(!st.can_resume_cue_with(&Cue::new(3), &cfg, &listener));
+        // Explicit Some(128) overrides clip 2's ClipMeta.priority (220) down to 128 < 150.
+        assert!(!st.can_resume_cue_with(&Cue::new(2).with_priority(128), &cfg, &listener));
+        // Explicit Some(200) overrides clip 3's ClipMeta.priority (40) up to 200 > 150.
+        assert!(st.can_resume_cue_with(&Cue::new(3).with_priority(200), &cfg, &listener));
     }
 }
