@@ -96,10 +96,14 @@ reflect! {
         pub cached_target: Option<Vec3> ["m"] [-100_000.0..=100_000.0] = None,
         /// Last `NavMesh::version()` planned against.
         pub cached_mesh_version: u64 = 0,
-        /// Last dynamic-obstacle canonical hash planned against.
+        /// Last matching path-blocking dynamic-obstacle canonical hash planned against.
         pub cached_obstacle_hash: u64 = 0,
         /// Walkable area bitmask (`(poly.area_mask & agent.mask) != 0` required to traverse a polygon).
         pub mask: u32 = 0xffff_ffff,
+        /// Agent layer bitmask matched against [`NavObstacle::agent_mask`] (`0` ignores all dynamic obstacles).
+        pub obstacle_layer: u32 = 1,
+        /// Obstacle-layer bitmask matched against [`NavObstacle::agent_layer`] (interacts iff `(agent.obstacle_layer & obs.agent_mask) != 0 && (obs.agent_layer & agent.obstacle_mask) != 0`).
+        pub obstacle_mask: u32 = 0xffff_ffff,
     }
 }
 
@@ -123,6 +127,20 @@ impl NavAgent {
     pub fn with_mask(mut self, mask: u32) -> Self {
         self.mask = mask;
         self
+    }
+
+    /// Builder setting the dynamic-obstacle filtering `obstacle_layer` and `obstacle_mask`
+    /// bitmasks (distinct from walkable polygon [`Self::mask`]).
+    pub fn with_obstacle_layer_mask(mut self, layer: u32, mask: u32) -> Self {
+        self.obstacle_layer = layer;
+        self.obstacle_mask = mask;
+        self
+    }
+
+    /// Returns `true` if `obstacle` is enabled and passes mutual agent/obstacle layer-mask filtering.
+    #[inline]
+    pub fn interacts_with_obstacle(&self, obstacle: &NavObstacle) -> bool {
+        obstacle.affects_agent(self)
     }
 
     /// Builder setting the arrival tolerance (`m`).
@@ -298,8 +316,9 @@ impl NavAgent {
 reflect! {
     /// Dynamic runtime obstacle component paired with [`Transform`].
     ///
-    /// When `enabled == true`, agents steer around the obstacle footprint and (if `blocks_path == true`)
-    /// A* treats portals occluded by the obstacle as blocked, automatically routing around it.
+    /// When `enabled == true`, agents whose `(obstacle_layer, obstacle_mask)` pass mutual
+    /// filtering against `(agent_layer, agent_mask)` steer around the obstacle footprint and
+    /// (if `blocks_path == true`) treat portals occluded by the obstacle as blocked in A*.
     pub struct NavObstacle {
         /// Cylindrical or oriented-box footprint shape.
         pub kind: ObstacleShape = ObstacleShape::Cylinder,
@@ -307,8 +326,12 @@ reflect! {
         pub half_extents: Vec3 ["m"] [0.05..=1000.0] = Vec3::new(0.5, 1.0, 0.5),
         /// Whether this obstacle is active (`false` disables both path blocking and avoidance).
         pub enabled: bool = true,
-        /// When `true`, A* avoids portals occluded by this obstacle and triggers automatic replanning.
+        /// When `true`, A* avoids portals occluded by this obstacle and triggers automatic replanning for matching agents.
         pub blocks_path: bool = true,
+        /// Obstacle layer bitmask matched against [`NavAgent::obstacle_mask`] (`0` affects no agents).
+        pub agent_layer: u32 = 1,
+        /// Agent-layer bitmask matched against [`NavAgent::obstacle_layer`] (interacts iff `(agent.obstacle_layer & obs.agent_mask) != 0 && (obs.agent_layer & agent.obstacle_mask) != 0`).
+        pub agent_mask: u32 = 0xffff_ffff,
     }
 }
 
@@ -320,6 +343,8 @@ impl NavObstacle {
             half_extents: Vec3::new(radius, half_height, radius),
             enabled: true,
             blocks_path: true,
+            agent_layer: 1,
+            agent_mask: 0xffff_ffff,
         }
     }
 
@@ -330,7 +355,30 @@ impl NavObstacle {
             half_extents: Vec3::new(hx, hy, hz),
             enabled: true,
             blocks_path: true,
+            agent_layer: 1,
+            agent_mask: 0xffff_ffff,
         }
+    }
+
+    /// Builder setting the obstacle filtering `agent_layer` and `agent_mask` bitmasks controlling
+    /// which [`NavAgent`]s interact with this obstacle across pathfinding, steering, push-out, and
+    /// overlap telemetry.
+    pub fn with_agent_layer_mask(mut self, layer: u32, mask: u32) -> Self {
+        self.agent_layer = layer;
+        self.agent_mask = mask;
+        self
+    }
+
+    /// Returns `true` if this obstacle is enabled and passes mutual layer/mask filtering against `agent`.
+    #[inline]
+    pub fn affects_agent(&self, agent: &NavAgent) -> bool {
+        self.enabled
+            && obstacle_filter_matches(
+                agent.obstacle_layer,
+                agent.obstacle_mask,
+                self.agent_layer,
+                self.agent_mask,
+            )
     }
 
     /// Validates all obstacle fields against `reflect!` bounds.
@@ -343,6 +391,18 @@ impl NavObstacle {
         }
         Ok(())
     }
+}
+
+/// Mutual bitmask filter between a [`NavAgent`] (`obstacle_layer`, `obstacle_mask`) and an enabled
+/// [`NavObstacle`] (`agent_layer`, `agent_mask`).
+#[inline]
+pub(crate) fn obstacle_filter_matches(
+    agent_layer: u32,
+    agent_mask: u32,
+    obs_layer: u32,
+    obs_mask: u32,
+) -> bool {
+    (agent_layer & obs_mask) != 0 && (obs_layer & agent_mask) != 0
 }
 
 reflect! {
@@ -421,7 +481,7 @@ reflect! {
         pub paths_computed: u64 = 0,
         /// Number of enabled [`NavObstacle`] entities on the latest tick.
         pub active_obstacles: u32 = 0,
-        /// True post-step worst horizontal overlap (`m`) on the latest tick across agent-agent and agent-obstacle pairs.
+        /// True post-step worst horizontal overlap (`m`) on the latest tick across agent-agent and matching agent-obstacle pairs.
         pub max_agent_overlap: f32 ["m"] = 0.0,
         /// Historical peak post-step horizontal overlap (`m`) observed across all stepped ticks (asserted by `nav::no_overlap`).
         pub peak_agent_overlap: f32 ["m"] = 0.0,

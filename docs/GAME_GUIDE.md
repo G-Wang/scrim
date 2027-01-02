@@ -97,6 +97,10 @@ before steering. Set `blocks_path` when it should affect path planning too.
 - **Brake before changing focus.** [`request_stop()`](../crates/scrim-nav/src/types.rs)
   keeps velocity for subsequent braking steps. `clear_target()` zeros it immediately.
   `set_target()` can interrupt braking. The game still chooses how the body turns.
+- **Filter obstacles per agent without splitting polygons.** Keep `NavAgent.mask`
+  for walkable surface areas, and pair `NavAgent::with_obstacle_layer_mask` with
+  `NavObstacle::with_agent_layer_mask` when a local reserved-space obstacle should
+  deflect passersby while letting a contact actor pass through in the same `nav::step`.
 - **Try to break it.** Close the gate mid-route, wait for rest, then reopen and
   retarget. Test a saturated replanning budget and a second agent approaching from
   the other side. `nav::no_overlap` checks peak overlap against `max`.

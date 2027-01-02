@@ -21355,3 +21355,1041 @@ fn issue_356_local_obstacle_pinch_never_oscillates() {
         );
     }
 }
+
+#[test]
+fn issue_358_per_agent_obstacle_filter_and_snapshot_parity() {
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let make_arena = || {
+        NavMesh::from_polys(
+            vec![p(-8.0, -8.0), p(-8.0, 8.0), p(8.0, 8.0), p(8.0, -8.0)],
+            &[PolyInput::new(vec![0, 1, 2, 3]).with_area(3, 1.0)],
+        )
+        .unwrap()
+    };
+
+    // 1. Exact Issue #358 two-lane reproduction + lane swap + bit-exact trajectory parity:
+    //    Both agents share the same area-3 polygon via distinct walkable masks (1 and 2) while
+    //    `NavAgent::obstacle_layer` / `NavObstacle::agent_mask` selectively filters the barrier.
+    type LaneTrack = Vec<(Vec3, Vec3)>;
+    let run_two_lanes = |enabled: bool,
+                         obs_layer: u32,
+                         obs_mask: u32,
+                         a1_lm: (u32, u32),
+                         a2_lm: (u32, u32)|
+     -> (LaneTrack, LaneTrack, f32) {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut barrier =
+            NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(obs_layer, obs_mask);
+        barrier.blocks_path = false;
+        barrier.enabled = enabled;
+        sim.world.insert(gate, barrier);
+
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(p(-4.0, -2.0)));
+        sim.world.insert(
+            e1,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(1)
+                .with_obstacle_layer_mask(a1_lm.0, a1_lm.1)
+                .with_target(p(4.0, -2.0)),
+        );
+        let e2 = sim.world.spawn();
+        sim.world
+            .insert(e2, Transform::from_translation(p(-4.0, 2.0)));
+        sim.world.insert(
+            e2,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(2)
+                .with_obstacle_layer_mask(a2_lm.0, a2_lm.1)
+                .with_target(p(4.0, 2.0)),
+        );
+
+        let mut t1 = Vec::with_capacity(90);
+        let mut t2 = Vec::with_capacity(90);
+        for _ in 0..90 {
+            sim.step().unwrap();
+            let q1 = sim.world.column::<Transform>().get(e1).unwrap().translation;
+            let v1 = sim.world.column::<NavAgent>().get(e1).unwrap().velocity;
+            let q2 = sim.world.column::<Transform>().get(e2).unwrap().translation;
+            let v2 = sim.world.column::<NavAgent>().get(e2).unwrap().velocity;
+            t1.push((q1, v1));
+            t2.push((q2, v2));
+        }
+        let no_overlap =
+            run_assertion(&app, "nav::no_overlap", &sim, json!({ "max": 0.0 })).unwrap();
+        assert_eq!(
+            no_overlap["pass"],
+            json!(true),
+            "nav::no_overlap must pass for enabled={enabled} obs=({obs_layer:#x},{obs_mask:#x}): {no_overlap}"
+        );
+        let peak = sim.world.resource::<NavTelemetry>().peak_agent_overlap;
+        (t1, t2, peak)
+    };
+
+    let (off_1, off_2, peak_off) = run_two_lanes(false, 1, u32::MAX, (1, u32::MAX), (2, u32::MAX));
+    let (on_1, on_2, peak_on) = run_two_lanes(true, 1, u32::MAX, (1, u32::MAX), (2, u32::MAX));
+    assert_eq!(peak_off, 0.0);
+    assert_eq!(peak_on, 0.0);
+    assert!(
+        (off_1[89].0.x - 1.95).abs() < 0.05 && (off_2[89].0.x - 1.95).abs() < 0.05,
+        "disabled baseline expected near x=1.950: l1={:?} l2={:?}",
+        off_1[89].0,
+        off_2[89].0
+    );
+    assert!(
+        (on_1[89].0.x - (-0.62)).abs() < 0.05 && (on_2[89].0.x - (-0.62)).abs() < 0.05,
+        "enabled baseline expected near x=-0.620: l1={:?} l2={:?}",
+        on_1[89].0,
+        on_2[89].0
+    );
+
+    // Enable gate for lane 1 only (`agent_mask = 1`): lane 1 == enabled, lane 2 == disabled bit-for-bit.
+    let (f1_l1, f1_l2, peak_f1) = run_two_lanes(true, 1, 1, (1, u32::MAX), (2, u32::MAX));
+    assert_eq!(peak_f1, 0.0);
+    assert_eq!(
+        f1_l1, on_1,
+        "lane 1 must match enabled baseline bit-for-bit"
+    );
+    assert_eq!(
+        f1_l2, off_2,
+        "lane 2 (excluded) must match disabled baseline bit-for-bit"
+    );
+
+    // Swap selection (`agent_mask = 2`): lane 2 == enabled, lane 1 == disabled bit-for-bit.
+    let (f2_l1, f2_l2, peak_f2) = run_two_lanes(true, 1, 2, (1, u32::MAX), (2, u32::MAX));
+    assert_eq!(peak_f2, 0.0);
+    assert_eq!(
+        f2_l1, off_1,
+        "lane 1 (excluded after swap) must match disabled baseline bit-for-bit"
+    );
+    assert_eq!(
+        f2_l2, on_2,
+        "lane 2 (affected after swap) must match enabled baseline bit-for-bit"
+    );
+
+    // Dual-direction filtering via obstacle layer (`agent_layer = 4`) + `NavAgent::obstacle_mask`:
+    // contact actor sets `obstacle_mask = !4` to ignore reserved-space layer 4 while still avoiding
+    // default layer-1 obstacles.
+    let (dl_l1, dl_l2, peak_dl) = run_two_lanes(true, 4, u32::MAX, (1, u32::MAX), (1, !4));
+    assert_eq!(peak_dl, 0.0);
+    assert_eq!(dl_l1, on_1);
+    assert_eq!(dl_l2, off_2);
+
+    // Verify contact actor (`obstacle_mask = !4`) STILL avoids a default layer-1 obstacle on its lane.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let g4 = sim.world.spawn();
+        sim.world.insert(g4, Transform::default());
+        let mut b4 = NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(4, u32::MAX);
+        b4.blocks_path = false;
+        sim.world.insert(g4, b4);
+        let g1 = sim.world.spawn();
+        sim.world
+            .insert(g1, Transform::from_translation(p(2.0, 2.15)));
+        let mut b1 = NavObstacle::cylinder(0.5, 1.0); // default (1, u32::MAX)
+        b1.blocks_path = false;
+        sim.world.insert(g1, b1);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-4.0, 2.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 2.0)
+                .with_obstacle_layer_mask(1, !4)
+                .with_target(p(5.0, 2.0)),
+        );
+        let b1_fp = ObstacleFootprint::from_pose(
+            p(2.0, 2.15),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            false,
+        );
+        let mut passed_g4_interior = false;
+        for _ in 0..180 {
+            sim.step().unwrap();
+            let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+            if q.x.abs() < 0.2 {
+                passed_g4_interior = true;
+            }
+            assert!(
+                b1_fp.push_out_xz(q, 0.34).is_none(),
+                "contact actor with obstacle_mask=!4 must still avoid layer-1 obstacle: q={q:?}"
+            );
+            assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+        }
+        assert!(passed_g4_interior);
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+    }
+
+    // 2. Mid-run `Sim::snapshot()` / `Sim::restore()` while excluded agent is ALREADY INSIDE the
+    //    obstacle footprint (`|x| < 0.15`): zero overlap, bit-identical continuation after restore.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut barrier = NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(1, 1);
+        barrier.blocks_path = false;
+        sim.world.insert(gate, barrier);
+        let barrier_fp = ObstacleFootprint::from_pose(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            ObstacleShape::Box,
+            Vec3::new(0.25, 1.0, 4.0),
+            false,
+        );
+
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(p(-4.0, -2.0)));
+        sim.world.insert(
+            e1,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(1)
+                .with_obstacle_layer_mask(1, u32::MAX)
+                .with_target(p(4.0, -2.0)),
+        );
+        let e2 = sim.world.spawn();
+        sim.world
+            .insert(e2, Transform::from_translation(p(-4.0, 2.0)));
+        sim.world.insert(
+            e2,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(2)
+                .with_obstacle_layer_mask(2, u32::MAX)
+                .with_target(p(4.0, 2.0)),
+        );
+
+        let mut snap = None;
+        let mut snap_tick = 0usize;
+        for step_idx in 0..90 {
+            sim.step().unwrap();
+            assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+            let q2 = sim.world.column::<Transform>().get(e2).unwrap().translation;
+            if snap.is_none() && q2.x.abs() < 0.10 && barrier_fp.push_out_xz(q2, 0.34).is_some() {
+                let check_mid =
+                    run_assertion(&app, "nav::no_overlap", &sim, json!({ "max": 0.0 })).unwrap();
+                assert_eq!(check_mid["pass"], json!(true));
+                snap = Some(sim.snapshot());
+                snap_tick = step_idx + 1;
+            }
+        }
+        let snap = snap.expect("excluded lane-2 agent must enter barrier footprint mid-run");
+        let cont_hash = sim.state_hash().unwrap();
+        let cont_q1 = sim.world.column::<Transform>().get(e1).unwrap().translation;
+        let cont_q2 = sim.world.column::<Transform>().get(e2).unwrap().translation;
+        let cont_a1 = sim.world.column::<NavAgent>().get(e1).unwrap().clone();
+        let cont_a2 = sim.world.column::<NavAgent>().get(e2).unwrap().clone();
+
+        sim.restore(&snap).unwrap();
+        // Verify restored obstacle/agent filters are preserved while excluded agent sits inside footprint.
+        assert_eq!(
+            sim.world
+                .column::<NavObstacle>()
+                .get(gate)
+                .unwrap()
+                .agent_mask,
+            1
+        );
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(e2)
+                .unwrap()
+                .obstacle_layer,
+            2
+        );
+        let q2_restored = sim.world.column::<Transform>().get(e2).unwrap().translation;
+        assert!(barrier_fp.push_out_xz(q2_restored, 0.34).is_some());
+        sim.steps((90 - snap_tick) as u64).unwrap();
+        assert_eq!(sim.state_hash().unwrap(), cont_hash);
+        assert_eq!(
+            sim.world.column::<Transform>().get(e1).unwrap().translation,
+            cont_q1
+        );
+        assert_eq!(
+            sim.world.column::<Transform>().get(e2).unwrap().translation,
+            cont_q2
+        );
+        assert_eq!(sim.world.column::<NavAgent>().get(e1).unwrap(), &cont_a1);
+        assert_eq!(sim.world.column::<NavAgent>().get(e2).unwrap(), &cont_a2);
+        let check_after =
+            run_assertion(&app, "nav::no_overlap", &sim, json!({ "max": 0.0 })).unwrap();
+        assert_eq!(check_after["pass"], json!(true));
+    }
+
+    // 3. `blocks_path = true` A* filtering, `NavUnreachableTrace::obstacle_entity` index remapping,
+    //    automatic priority replanning on runtime filter mutation, and `blocks_path = false`
+    //    occluded-rim unlock.
+    {
+        use scrim_nav::{UnreachableReason, attach_nav_unreachable_trace, nav_unreachable_trace};
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        assert!(attach_nav_unreachable_trace(&mut sim).is_none());
+
+        // Spawn `obs_0` (excluded for layer 2), `obs_local` (matching `blocks_path = false` for
+        // layer 2), and `obs_1` (`blocks_path = true` for layer 2, covering `(4.0, 2.0)`).
+        // For layer 2, `PathQuery::obstacles` contains `[obs_local, obs_1]`, placing `obs_1` at
+        // filtered index `1` while skipping excluded `obs_0` — and `obstacle_entity` must remap to `obs_1`.
+        let obs_0 = sim.world.spawn();
+        sim.world
+            .insert(obs_0, Transform::from_translation(p(4.0, 2.0)));
+        sim.world.insert(
+            obs_0,
+            NavObstacle::cylinder(1.0, 1.0).with_agent_layer_mask(1, 1),
+        );
+        let obs_local = sim.world.spawn();
+        sim.world
+            .insert(obs_local, Transform::from_translation(p(-6.0, 6.0)));
+        let mut o_loc = NavObstacle::cylinder(0.4, 1.0).with_agent_layer_mask(1, 2);
+        o_loc.blocks_path = false;
+        sim.world.insert(obs_local, o_loc);
+        let obs_1 = sim.world.spawn();
+        sim.world
+            .insert(obs_1, Transform::from_translation(p(4.0, 2.0)));
+        sim.world.insert(
+            obs_1,
+            NavObstacle::cylinder(1.0, 1.0).with_agent_layer_mask(1, 2),
+        );
+
+        // Agent A (layer 1) walks straight through `obs_lane1_ignored` (`agent_mask = 2`).
+        let obs_lane1_ignored = sim.world.spawn();
+        sim.world
+            .insert(obs_lane1_ignored, Transform::from_translation(p(0.0, -2.0)));
+        sim.world.insert(
+            obs_lane1_ignored,
+            NavObstacle::cuboid(0.5, 1.0, 1.5).with_agent_layer_mask(1, 2),
+        );
+
+        let a_pass = sim.world.spawn();
+        sim.world
+            .insert(a_pass, Transform::from_translation(p(-3.0, -2.0)));
+        let mut ag_p = NavAgent::new(0.35, 3.0)
+            .with_obstacle_layer_mask(1, u32::MAX)
+            .with_target(p(3.0, -2.0));
+        ag_p.repath_interval = 0.0;
+        sim.world.insert(a_pass, ag_p);
+
+        let a_unreach = sim.world.spawn();
+        sim.world
+            .insert(a_unreach, Transform::from_translation(p(-3.0, 2.0)));
+        let mut ag_u = NavAgent::new(0.35, 3.0)
+            .with_obstacle_layer_mask(2, u32::MAX)
+            .with_target(p(4.0, 2.0));
+        ag_u.repath_interval = 0.0; // disable periodic replan so ONLY filter-change hash can wake it
+        sim.world.insert(a_unreach, ag_u);
+
+        // Unaffected bystander (layer 4, `repath_interval = 0.0`): must NEVER replan when
+        // non-matching `obs_1` toggles filter bits `2 -> 1` or when excluded `obs_0` moves.
+        let a_bystander = sim.world.spawn();
+        sim.world
+            .insert(a_bystander, Transform::from_translation(p(-6.0, -5.0)));
+        let mut ag_b = NavAgent::new(0.35, 1.0)
+            .with_obstacle_layer_mask(4, u32::MAX)
+            .with_target(p(6.0, -5.0));
+        ag_b.repath_interval = 0.0;
+        sim.world.insert(a_bystander, ag_b);
+
+        sim.step().unwrap();
+        let paths_after_init = sim.world.resource::<NavTelemetry>().paths_computed;
+        assert_eq!(paths_after_init, 3);
+        let bystander_hash_0 = sim
+            .world
+            .column::<NavAgent>()
+            .get(a_bystander)
+            .unwrap()
+            .cached_obstacle_hash;
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(a_unreach)
+                .unwrap()
+                .status,
+            NavAgentStatus::Unreachable
+        );
+        let trace = nav_unreachable_trace(&sim).unwrap();
+        assert_eq!(trace.samples().len(), 1);
+        let sample = trace.samples().front().unwrap();
+        assert_eq!(sample.agent, a_unreach);
+        assert!(
+            matches!(
+                sample.reason,
+                UnreachableReason::GoalObstructed {
+                    obstacle_index: 1,
+                    ..
+                }
+            ),
+            "filtered PathQuery::obstacles places obs_local at 0 and obs_1 at 1: {:?}",
+            sample.reason
+        );
+        assert_eq!(
+            sample.obstacle_entity,
+            Some(obs_1),
+            "obstacle_entity must remap filtered index 1 to obs_1 (past excluded obs_0 and local obs_local)"
+        );
+        drop(trace);
+
+        // Move excluded `obs_0` (affects layer 1 only): only `a_pass` replans (`+1`); neither
+        // `a_bystander` (layer 4) nor `a_unreach` (layer 2) replans.
+        sim.world
+            .column_mut::<Transform>()
+            .get_mut(obs_0)
+            .unwrap()
+            .translation = p(4.25, 2.0);
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world.resource::<NavTelemetry>().paths_computed,
+            paths_after_init + 1,
+            "moving layer-1 obstacle must only replan matching layer-1 agent, never layer-2/layer-4 bystanders"
+        );
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(a_bystander)
+                .unwrap()
+                .cached_obstacle_hash,
+            bystander_hash_0
+        );
+
+        // Mutate `obs_1.agent_mask = 1` (now ignores `a_unreach` and starts affecting `a_pass`):
+        // `a_unreach` and `a_pass` replan (`+2`), while `a_bystander` (layer 4) stays untouched.
+        sim.world
+            .column_mut::<NavObstacle>()
+            .get_mut(obs_1)
+            .unwrap()
+            .agent_mask = 1;
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world.resource::<NavTelemetry>().paths_computed,
+            paths_after_init + 3,
+            "toggling obs_1 agent_mask 2->1 must only replan affected layer-1 and layer-2 agents, not layer-4 bystander"
+        );
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(a_bystander)
+                .unwrap()
+                .cached_obstacle_hash,
+            bystander_hash_0
+        );
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(a_unreach)
+                .unwrap()
+                .status,
+            NavAgentStatus::Moving,
+            "mutating obstacle filter so it no longer blocks agent must immediately trigger replan"
+        );
+        sim.steps(120).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(a_pass).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(
+            sim.world
+                .column::<NavAgent>()
+                .get(a_unreach)
+                .unwrap()
+                .status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+    }
+
+    // 4. `blocks_path = false` occluded-rim unlock when obstacle filter stops matching the agent.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let cover = sim.world.spawn();
+        sim.world
+            .insert(cover, Transform::from_translation(p(2.0, 0.0)));
+        let mut o = NavObstacle::cylinder(0.8, 1.0).with_agent_layer_mask(1, 1);
+        o.blocks_path = false;
+        sim.world.insert(cover, o);
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(0.0, 0.0)));
+        let mut ag = NavAgent::new(0.35, 3.0)
+            .with_obstacle_layer_mask(1, u32::MAX)
+            .with_target(p(2.0, 0.0));
+        ag.repath_interval = 0.0;
+        sim.world.insert(e, ag);
+        sim.steps(60).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Blocked
+        );
+        sim.world
+            .column_mut::<NavObstacle>()
+            .get_mut(cover)
+            .unwrap()
+            .agent_mask = 2;
+        sim.steps(60).unwrap();
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Arrived
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+    }
+
+    // 5. Walkable polygon `NavAgent::mask` stays strictly independent of obstacle layer/mask:
+    //    agent with `mask = 1` and `obstacle_layer = 2` walks straight through an `agent_mask = 1`
+    //    obstacle on the `area = 1` polygon yet stops `Blocked` at the `x = 0` seam and never enters
+    //    the `area = 2` polygon.
+    {
+        let two_area = NavMesh::from_polys(
+            vec![
+                p(-4.0, -2.0),
+                p(-4.0, 2.0),
+                p(0.0, 2.0),
+                p(0.0, -2.0),
+                p(4.0, 2.0),
+                p(4.0, -2.0),
+            ],
+            &[
+                PolyInput::new(vec![0, 1, 2, 3]).with_area(1, 1.0),
+                PolyInput::new(vec![3, 2, 4, 5]).with_area(2, 1.0),
+            ],
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(two_area);
+        let ign = sim.world.spawn();
+        sim.world
+            .insert(ign, Transform::from_translation(p(-1.0, 0.0)));
+        sim.world.insert(
+            ign,
+            NavObstacle::cuboid(0.25, 1.0, 1.8).with_agent_layer_mask(1, 1),
+        );
+        let e = sim.world.spawn();
+        sim.world
+            .insert(e, Transform::from_translation(p(-2.5, 0.0)));
+        sim.world.insert(
+            e,
+            NavAgent::new(0.34, 2.0)
+                .with_mask(1)
+                .with_obstacle_layer_mask(2, u32::MAX)
+                .with_target(p(2.0, 0.0)),
+        );
+        sim.steps(60).unwrap();
+        let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+        assert!(
+            q.x > -0.5 && q.x <= 1e-4,
+            "agent must pass excluded obstacle at x=-1 yet stop at area=1/area=2 boundary x=0: q={q:?}"
+        );
+        assert_eq!(
+            sim.world.column::<NavAgent>().get(e).unwrap().status,
+            NavAgentStatus::Blocked,
+            "walkable polygon area mask must remain independent of obstacle_layer/obstacle_mask"
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+    }
+
+    // 6. Non-vacuous indexed broadphase (`>= 66` sparse obstacles + `4` agents with `r <= 2.0`)
+    //    end-to-end parity: excluded agents pass through matching barrier cleanly with zero overlap.
+    {
+        let big_arena = NavMesh::from_polys(
+            vec![
+                p(-10.0, -10.0),
+                p(-10.0, 160.0),
+                p(160.0, 160.0),
+                p(160.0, -10.0),
+            ],
+            &[PolyInput::new(vec![0, 1, 2, 3]).with_area(3, 1.0)],
+        )
+        .unwrap();
+        let run_indexed = |enabled: bool, barrier_mask: u32| -> Vec<Vec3> {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Config::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(big_arena.clone());
+            // 64 distant sparse cylinders (activates indexed SuffixSweep broadphase with 4 agents).
+            for k in 0..64 {
+                let oe = sim.world.spawn();
+                sim.world.insert(
+                    oe,
+                    Transform::from_translation(p(
+                        24.0 + ((k % 16) as f32) * 8.0,
+                        40.0 + ((k / 16) as f32) * 24.0,
+                    )),
+                );
+                let mut o = NavObstacle::cylinder(0.4, 1.0);
+                o.blocks_path = false;
+                sim.world.insert(oe, o);
+            }
+            // Two lane barriers at `x = 0`, `z = -2` and `z = +2`.
+            for bz in [-2.0_f32, 2.0_f32] {
+                let be = sim.world.spawn();
+                sim.world
+                    .insert(be, Transform::from_translation(p(0.0, bz)));
+                let mut o = NavObstacle::cylinder(0.6, 1.0).with_agent_layer_mask(1, barrier_mask);
+                o.blocks_path = false;
+                o.enabled = enabled;
+                sim.world.insert(be, o);
+            }
+            let mut ents = Vec::new();
+            for &(z, layer) in &[(-2.0_f32, 1u32), (2.0, 2u32), (6.0, 1u32), (10.0, 2u32)] {
+                let e = sim.world.spawn();
+                sim.world.insert(e, Transform::from_translation(p(-3.0, z)));
+                sim.world.insert(
+                    e,
+                    NavAgent::new(0.34, 2.0)
+                        .with_obstacle_layer_mask(layer, u32::MAX)
+                        .with_target(p(3.0, z)),
+                );
+                ents.push(e);
+            }
+            sim.steps(60).unwrap();
+            assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+            let no_ov =
+                run_assertion(&app, "nav::no_overlap", &sim, json!({ "max": 0.0 })).unwrap();
+            assert_eq!(no_ov["pass"], json!(true));
+            ents.into_iter()
+                .map(|e| sim.world.column::<Transform>().get(e).unwrap().translation)
+                .collect()
+        };
+        let off_pos = run_indexed(false, u32::MAX);
+        let on_pos = run_indexed(true, u32::MAX);
+        let flt_pos = run_indexed(true, 1);
+        // Agent 1 (`z = 2.0`, layer 2) ignores the barrier at `(0, 2)` and matches disabled bit-for-bit.
+        assert_eq!(flt_pos[1], off_pos[1]);
+        // Agent 0 (`z = -2.0`, layer 1) IS affected by the barrier at `(0, -2)` and matches enabled bit-for-bit.
+        assert_ne!(flt_pos[0], off_pos[0]);
+        assert_eq!(flt_pos[0], on_pos[0]);
+    }
+
+    // 7. Stationary-peer barrier bypass (`Step 4`) respects per-agent obstacle filtering:
+    //    an obstacle blocking the `+right` bypass lane deflects/halted a matching agent onto `-right`,
+    //    while an excluded agent still takes the unobstructed `+right` lane.
+    {
+        let run_bypass = |agent_layer: u32| -> f32 {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Config::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            // Stationary 2-peer barrier blocking `x = 0, z in [-0.45, +0.45]`.
+            for bz in [-0.35_f32, 0.35_f32] {
+                let pe = sim.world.spawn();
+                sim.world
+                    .insert(pe, Transform::from_translation(p(0.0, bz)));
+                sim.world.insert(pe, NavAgent::new(0.35, 0.0));
+            }
+            // Obstacle blocking the `+right` (`+Z`) bypass lane (`z = 1.4`), affecting layer 1 only.
+            let oe = sim.world.spawn();
+            sim.world
+                .insert(oe, Transform::from_translation(p(0.0, 1.4)));
+            let mut obs = NavObstacle::cuboid(0.8, 1.0, 0.8).with_agent_layer_mask(1, 1);
+            obs.blocks_path = false;
+            sim.world.insert(oe, obs);
+
+            let walker = sim.world.spawn();
+            sim.world
+                .insert(walker, Transform::from_translation(p(-2.0, 0.0)));
+            sim.world.insert(
+                walker,
+                NavAgent::new(0.35, 2.5)
+                    .with_obstacle_layer_mask(agent_layer, u32::MAX)
+                    .with_target(p(3.0, 0.0)),
+            );
+            let mut peak_z = 0.0_f32;
+            let mut min_z = 0.0_f32;
+            for _ in 0..90 {
+                sim.step().unwrap();
+                let q = sim
+                    .world
+                    .column::<Transform>()
+                    .get(walker)
+                    .unwrap()
+                    .translation;
+                peak_z = scrim_math::dmath::max(peak_z, q.z);
+                min_z = scrim_math::dmath::min(min_z, q.z);
+            }
+            assert_eq!(
+                sim.world.column::<NavAgent>().get(walker).unwrap().status,
+                NavAgentStatus::Arrived
+            );
+            if peak_z.abs() >= min_z.abs() {
+                peak_z
+            } else {
+                min_z
+            }
+        };
+        let z_matching = run_bypass(1);
+        let z_excluded = run_bypass(2);
+        assert!(
+            z_matching < -0.5,
+            "matching agent must bypass via -Z when +Z lane has matching obstacle: {z_matching}"
+        );
+        assert!(
+            z_excluded > 0.5,
+            "excluded agent must bypass via canonical +Z (+right) lane ignoring layer-1 obstacle: {z_excluded}"
+        );
+    }
+
+    // 8. Live filter mutation on a `blocks_path = false` obstacle takes effect immediately on the
+    //    next tick without triggering a redundant A* replan (`paths_computed` stays unchanged) while
+    //    keeping `active_obstacles == 1`.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut barrier = NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(1, 0);
+        barrier.blocks_path = false;
+        sim.world.insert(gate, barrier);
+        let e1 = sim.world.spawn();
+        sim.world
+            .insert(e1, Transform::from_translation(p(-4.0, -2.0)));
+        let mut a1 = NavAgent::new(0.34, 2.0)
+            .with_obstacle_layer_mask(1 << 5, u32::MAX)
+            .with_target(p(4.0, -2.0));
+        a1.repath_interval = 0.0;
+        sim.world.insert(e1, a1);
+        let e2 = sim.world.spawn();
+        sim.world
+            .insert(e2, Transform::from_translation(p(-4.0, 2.0)));
+        let mut a2 = NavAgent::new(0.34, 2.0)
+            .with_obstacle_layer_mask(1 << 6, u32::MAX)
+            .with_target(p(4.0, 2.0));
+        a2.repath_interval = 0.0;
+        sim.world.insert(e2, a2);
+
+        sim.steps(61).unwrap();
+        assert!(
+            sim.world
+                .column::<Transform>()
+                .get(e1)
+                .unwrap()
+                .translation
+                .x
+                .abs()
+                < 0.05
+        );
+        assert!(
+            sim.world
+                .column::<Transform>()
+                .get(e2)
+                .unwrap()
+                .translation
+                .x
+                .abs()
+                < 0.05
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().active_obstacles, 1);
+        assert_eq!(sim.world.resource::<NavTelemetry>().paths_computed, 2);
+
+        // Include only `e1` (`agent_mask = 1 << 5`): immediate push-out for `e1`, none for `e2`, no replan.
+        sim.world
+            .column_mut::<NavObstacle>()
+            .get_mut(gate)
+            .unwrap()
+            .agent_mask = 1 << 5;
+        sim.step().unwrap();
+        assert!(
+            sim.world
+                .column::<Transform>()
+                .get(e1)
+                .unwrap()
+                .translation
+                .x
+                .abs()
+                >= 0.59
+        );
+        assert!(
+            sim.world
+                .column::<Transform>()
+                .get(e2)
+                .unwrap()
+                .translation
+                .x
+                .abs()
+                < 0.15
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().paths_computed, 2);
+
+        // Include everyone (`u32::MAX`): `e2` is pushed out on the next tick, still without replanning.
+        sim.world
+            .column_mut::<NavObstacle>()
+            .get_mut(gate)
+            .unwrap()
+            .agent_mask = u32::MAX;
+        sim.step().unwrap();
+        assert!(
+            sim.world
+                .column::<Transform>()
+                .get(e2)
+                .unwrap()
+                .translation
+                .x
+                .abs()
+                >= 0.59
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().paths_computed, 2);
+    }
+
+    // 9. Step 6 post-peer-separation second obstacle push-out pass respects per-agent filtering:
+    //    overlapping peers seated inside an excluded obstacle still separate cleanly from each other
+    //    without being pushed out of the excluded obstacle (`max_agent_overlap == 0.0`).
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        let post = sim.world.spawn();
+        sim.world.insert(post, Transform::default());
+        let mut obs = NavObstacle::cylinder(1.0, 1.0).with_agent_layer_mask(1, 0);
+        obs.blocks_path = false;
+        sim.world.insert(post, obs);
+        let p0 = sim.world.spawn();
+        sim.world
+            .insert(p0, Transform::from_translation(p(-0.1, 0.0)));
+        sim.world.insert(p0, NavAgent::new(0.25, 1.0));
+        let p1 = sim.world.spawn();
+        sim.world
+            .insert(p1, Transform::from_translation(p(0.1, 0.0)));
+        sim.world.insert(
+            p1,
+            NavAgent::new(0.25, 1.0).with_obstacle_layer_mask(1 << 31, u32::MAX),
+        );
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world.column::<Transform>().get(p0).unwrap().translation,
+            p(-0.25, 0.0)
+        );
+        assert_eq!(
+            sim.world.column::<Transform>().get(p1).unwrap().translation,
+            p(0.25, 0.0)
+        );
+        assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+    }
+
+    // 10. Caller-owned transforms (`integrate_transforms = false`) steer and measure overlap only
+    //     against matching obstacles without moving `Transform`.
+    {
+        let mut app = App::new();
+        app.tick_hz = 30;
+        app.plugin(&scrim_nav::PLUGIN);
+        let mut sim = app.build(&Config::default()).unwrap();
+        sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+        sim.world.resource_mut::<NavConfig>().integrate_transforms = false;
+        let gate = sim.world.spawn();
+        sim.world.insert(gate, Transform::default());
+        let mut obs = NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(1, 0);
+        obs.blocks_path = false;
+        sim.world.insert(gate, obs);
+        let at = p(-0.1, 2.0);
+        let e = sim.world.spawn();
+        sim.world.insert(e, Transform::from_translation(at));
+        sim.world
+            .insert(e, NavAgent::new(0.34, 2.0).with_target(p(4.0, 2.0)));
+        sim.step().unwrap();
+        let excluded_vel = sim.world.column::<NavAgent>().get(e).unwrap().velocity;
+        assert!(excluded_vel.x > 0.0);
+        assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+        assert_eq!(
+            sim.world.column::<Transform>().get(e).unwrap().translation,
+            at
+        );
+
+        sim.world
+            .column_mut::<NavObstacle>()
+            .get_mut(gate)
+            .unwrap()
+            .agent_mask = u32::MAX;
+        sim.step().unwrap();
+        assert_eq!(
+            sim.world.column::<Transform>().get(e).unwrap().translation,
+            at
+        );
+        assert!(sim.world.resource::<NavTelemetry>().max_agent_overlap > 0.48);
+        assert!(sim.world.column::<NavAgent>().get(e).unwrap().velocity.x < excluded_vel.x);
+    }
+
+    // 11. Fast swept crossing (#364) and local two-cylinder pinch (#356) both respect per-agent
+    //     obstacle filtering bit-identically to disabled/enabled controls.
+    {
+        // 11a. Swept crossing (`speed = 60 m/s` at 30 Hz = 2 m/tick across barrier at x = 0).
+        for snap in [true, false] {
+            let run_fast = |enabled: bool, obs_mask: u32| -> [(Vec3, Vec3); 2] {
+                let mut app = App::new();
+                app.tick_hz = 30;
+                app.plugin(&scrim_nav::PLUGIN);
+                let mut sim = app.build(&Config::default()).unwrap();
+                sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+                sim.world.resource_mut::<NavConfig>().snap_to_surface = snap;
+                let gate = sim.world.spawn();
+                sim.world.insert(gate, Transform::default());
+                let mut barrier =
+                    NavObstacle::cuboid(0.25, 1.0, 4.0).with_agent_layer_mask(1, obs_mask);
+                barrier.blocks_path = false;
+                barrier.enabled = enabled;
+                sim.world.insert(gate, barrier);
+                let ents = [(-2.0_f32, 1u32), (2.0, 2u32)].map(|(z, layer)| {
+                    let e = sim.world.spawn();
+                    sim.world.insert(e, Transform::from_translation(p(-1.0, z)));
+                    let mut ag = NavAgent::new(0.34, 60.0)
+                        .with_obstacle_layer_mask(layer, u32::MAX)
+                        .with_target(p(4.0, z));
+                    ag.velocity = p(60.0, 0.0);
+                    sim.world.insert(e, ag);
+                    e
+                });
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+                ents.map(|e| {
+                    (
+                        sim.world.column::<Transform>().get(e).unwrap().translation,
+                        sim.world.column::<NavAgent>().get(e).unwrap().velocity,
+                    )
+                })
+            };
+            let flt = run_fast(true, 1);
+            let on = run_fast(true, u32::MAX);
+            let off = run_fast(false, u32::MAX);
+            assert!(
+                flt[0].0.x <= -0.585,
+                "matched lane 0 must clip clear of barrier face -0.59: {:?}",
+                flt[0].0
+            );
+            assert!(flt[1].0.x > 0.9, "excluded lane 1 must cross barrier");
+            assert_eq!(flt[0], on[0], "snap={snap} matched lane 0 == enabled");
+            assert_eq!(flt[1], off[1], "snap={snap} excluded lane 1 == disabled");
+        }
+
+        // 11b. Local two-cylinder pinch gap (#356): layer-1 agent brakes cleanly in front of the
+        //      impassable gap while layer-2 agent passes straight through the same gap to arrival.
+        let run_pinch = |agent_layer: u32| -> (Vec3, NavAgentStatus) {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Config::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            for cz in [-0.70_f32, 0.70_f32] {
+                let pe = sim.world.spawn();
+                sim.world
+                    .insert(pe, Transform::from_translation(p(0.0, cz)));
+                let mut o = NavObstacle::cylinder(0.45, 1.0).with_agent_layer_mask(1, 1);
+                o.blocks_path = false;
+                sim.world.insert(pe, o);
+            }
+            let e = sim.world.spawn();
+            sim.world
+                .insert(e, Transform::from_translation(p(-3.0, 0.0)));
+            sim.world.insert(
+                e,
+                NavAgent::new(0.35, 2.0)
+                    .with_obstacle_layer_mask(agent_layer, u32::MAX)
+                    .with_target(p(3.0, 0.0)),
+            );
+            sim.steps(120).unwrap();
+            assert_eq!(sim.world.resource::<NavTelemetry>().peak_agent_overlap, 0.0);
+            (
+                sim.world.column::<Transform>().get(e).unwrap().translation,
+                sim.world.column::<NavAgent>().get(e).unwrap().status,
+            )
+        };
+        let (q_pinched, st_pinched) = run_pinch(1);
+        let (q_clear, st_clear) = run_pinch(2);
+        assert!(
+            q_pinched.x < -0.2,
+            "layer-1 agent must brake before impassable pinch gap: {q_pinched:?}"
+        );
+        assert_ne!(st_pinched, NavAgentStatus::Arrived);
+        assert!(
+            q_clear.x >= 2.70 && st_clear == NavAgentStatus::Arrived,
+            "layer-2 agent must pass straight through excluded pinch gap: q={q_clear:?} st={st_clear:?}"
+        );
+    }
+
+    // 12. End-to-end `step_nav` negative checks for `obs_all_default == true` and zero-layer /
+    //     zero-mask combinations (both `blocks_path = false` and `blocks_path = true`):
+    //     excluded agents walk straight through the obstacle center with `max_agent_overlap == 0.0`.
+    {
+        let cases: &[(u32, u32, u32, u32, bool)] = &[
+            // Default obstacle `(1, u32::MAX)` exercises `obs_all_default == true` fast path:
+            (1, u32::MAX, 0, u32::MAX, false),
+            (1, u32::MAX, 1, 0, false),
+            (1, u32::MAX, 1, 2, false),
+            (1, u32::MAX, 0, u32::MAX, true),
+            (1, u32::MAX, 1, 0, true),
+            (1, u32::MAX, 1, 2, true),
+            // Obstacle `agent_layer == 0` vs default agent `(1, u32::MAX)`:
+            (0, u32::MAX, 1, u32::MAX, false),
+            (0, u32::MAX, 1, u32::MAX, true),
+        ];
+        for &(ol, om, al, am, blocks_path) in cases {
+            let mut app = App::new();
+            app.tick_hz = 30;
+            app.plugin(&scrim_nav::PLUGIN);
+            let mut sim = app.build(&Config::default()).unwrap();
+            sim.world.opaque_mut::<NavMesh>().replace(make_arena());
+            let gate = sim.world.spawn();
+            sim.world.insert(gate, Transform::default());
+            let mut barrier = NavObstacle::cuboid(0.4, 1.0, 4.0).with_agent_layer_mask(ol, om);
+            barrier.blocks_path = blocks_path;
+            sim.world.insert(gate, barrier);
+            let e = sim.world.spawn();
+            sim.world
+                .insert(e, Transform::from_translation(p(-3.0, 0.0)));
+            sim.world.insert(
+                e,
+                NavAgent::new(0.34, 3.0)
+                    .with_obstacle_layer_mask(al, am)
+                    .with_target(p(3.0, 0.0)),
+            );
+            let mut passed_center = false;
+            for _ in 0..90 {
+                sim.step().unwrap();
+                assert_eq!(sim.world.resource::<NavTelemetry>().max_agent_overlap, 0.0);
+                let q = sim.world.column::<Transform>().get(e).unwrap().translation;
+                if q.x.abs() < 0.2 && q.z.abs() < 0.05 {
+                    passed_center = true;
+                }
+            }
+            assert!(
+                passed_center,
+                "excluded agent ({al:#x},{am:#x}) must cross obs ({ol:#x},{om:#x}) blocks_path={blocks_path}"
+            );
+            assert_eq!(
+                sim.world.column::<NavAgent>().get(e).unwrap().status,
+                NavAgentStatus::Arrived,
+                "excluded agent ({al:#x},{am:#x}) must arrive across obs ({ol:#x},{om:#x}) blocks_path={blocks_path}"
+            );
+        }
+    }
+}

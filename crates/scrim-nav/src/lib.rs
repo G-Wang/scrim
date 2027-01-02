@@ -37,7 +37,10 @@
 //!   Budgeted per-tick replanning, smooth arrival braking, controlled mid-route
 //!   braking ([`NavAgent::request_stop`] / [`NavAgentStatus::Stopping`]),
 //!   reciprocal predictive peer avoidance with right-hand symmetry breaking,
-//!   dynamic obstacle avoidance, optional surface clamping, and opt-in
+//!   dynamic obstacle avoidance with per-agent mutual layer/mask filtering
+//!   ([`NavAgent::obstacle_layer`]/[`NavAgent::obstacle_mask`] vs.
+//!   [`NavObstacle::agent_layer`]/[`NavObstacle::agent_mask`]), optional surface
+//!   clamping, and opt-in
 //!   hash-invisible [`NavUnreachableTrace`] (`attach_nav_unreachable_trace`)
 //!   recording steering-time [`UnreachableReason`]s and blocking obstacle
 //!   entities without affecting `Sim::hash()` / `Sim::snapshot()`.
@@ -234,7 +237,7 @@ static ASSERTIONS: &[Assertion] = &[
     Assertion {
         name: "no_overlap",
         params: "{ max: f32 }",
-        doc: "Assert nav stepped at least once with >= 1 active agent and historical peak post-step peer/obstacle overlap stayed <= `max` meters",
+        doc: "Assert nav stepped at least once with >= 1 active agent and historical peak post-step peer/matching-obstacle overlap stayed <= `max` meters",
         f: assert_no_overlap,
     },
     Assertion {

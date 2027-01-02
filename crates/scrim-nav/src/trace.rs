@@ -51,8 +51,11 @@ pub struct NavUnreachableSample {
     /// periodic repaths that remained `Unreachable`.
     pub emitted_event: bool,
     /// Exact failure branch reported by [`find_path_with_diagnostics`](crate::find_path_with_diagnostics).
+    /// Note that `reason.obstacle_index()` indexes the agent's filter-matching obstacle slice (and
+    /// `NoRoute::active_obstacle_count` counts matching obstacles only), not `NavTelemetry::active_obstacles`;
+    /// use [`Self::obstacle_entity`] for the owning ECS entity.
     pub reason: UnreachableReason,
-    /// Owning ECS entity of the first canonical blocking [`NavObstacle`](crate::NavObstacle)
+    /// Owning ECS entity of the first canonical matching blocking [`NavObstacle`](crate::NavObstacle)
     /// when `reason` is [`UnreachableReason::StartObstructed`] or
     /// [`UnreachableReason::GoalObstructed`]; `None` otherwise.
     pub obstacle_entity: Option<Entity>,
