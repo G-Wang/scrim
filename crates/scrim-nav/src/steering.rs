@@ -6066,29 +6066,24 @@ pub fn step_nav(ctx: &mut Ctx<'_>) -> Result<(), Error> {
                             };
                             (np.pos, Some(np))
                         } else {
-                            let np = sweep::on_surface(
-                                &mesh,
-                                start_np,
-                                proposed,
-                                &aw.agent,
-                                &candidates,
-                            )?;
+                            let np = candidates
+                                .sweep_on_surface(&mesh, start_np, proposed, &aw.agent)?;
                             (np.pos, Some(np))
                         }
                     } else {
                         let np =
-                            sweep::on_surface(&mesh, start_np, proposed, &aw.agent, &candidates)?;
+                            candidates.sweep_on_surface(&mesh, start_np, proposed, &aw.agent)?;
                         (np.pos, Some(np))
                     }
                 } else {
                     (
-                        sweep::flat(aw.pos, proposed, aw.agent.radius, &candidates)?,
+                        candidates.sweep_flat(aw.pos, proposed, aw.agent.radius)?,
                         None,
                     )
                 }
             } else {
                 (
-                    sweep::flat(aw.pos, proposed, aw.agent.radius, &candidates)?,
+                    candidates.sweep_flat(aw.pos, proposed, aw.agent.radius)?,
                     None,
                 )
             };

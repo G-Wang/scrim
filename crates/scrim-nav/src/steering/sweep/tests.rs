@@ -19,7 +19,7 @@ fn local_sweeps_leave_path_blockers_to_the_planner() -> Result<(), Error> {
     let end = p(1., 0.);
     let radius = 0.125;
     assert_eq!(
-        flat(start, end, radius, &Obstacles::new(&[path_post], [radius]))?,
+        Obstacles::new(&[path_post], [radius]).sweep_flat(start, end, radius)?,
         end
     );
     let other = ObstacleFootprint::from_pose(
@@ -30,33 +30,18 @@ fn local_sweeps_leave_path_blockers_to_the_planner() -> Result<(), Error> {
         false,
     );
     assert_eq!(
-        flat(
-            start,
-            end,
-            radius,
-            &Obstacles::new(&[path_post, other], [radius])
-        )?,
+        Obstacles::new(&[path_post, other], [radius]).sweep_flat(start, end, radius)?,
         end
     );
     path_post.blocks_path = false;
     assert_eq!(
-        flat(
-            start,
-            end,
-            radius,
-            &Obstacles::new(&[path_post, other], [radius])
-        )?,
+        Obstacles::new(&[path_post, other], [radius]).sweep_flat(start, end, radius)?,
         p(-0.25, 0.)
     );
     // Leave an overlapping endpoint to the existing push-out solver.
     let inside = p(0.0625, 0.);
     assert_eq!(
-        flat(
-            start,
-            inside,
-            radius,
-            &Obstacles::new(&[path_post], [radius])
-        )?,
+        Obstacles::new(&[path_post], [radius]).sweep_flat(start, inside, radius)?,
         inside
     );
     Ok(())
@@ -77,14 +62,9 @@ fn a_post_on_a_wall_slide_stops_the_second_leg() -> Result<(), Error> {
         Vec3::splat(0.25),
         false,
     )];
-    let q = on_surface(
-        &mesh,
-        start,
-        p(8., 2.),
-        &a,
-        &Obstacles::new(&obs, [a.radius]),
-    )?
-    .pos;
+    let q = Obstacles::new(&obs, [a.radius])
+        .sweep_on_surface(&mesh, start, p(8., 2.), &a)?
+        .pos;
     assert!(q.x > 4.99 && q.x <= 5. && q.z.abs() < 1e-4, "{q:?}");
     assert!(obs[0].push_out_xz(q, a.radius).is_none());
     Ok(())
@@ -106,14 +86,9 @@ fn the_approach_to_a_wall_can_enter_the_margin_before_a_slide_crosses_the_post()
         Vec3::splat(0.125),
         false,
     )];
-    let q = on_surface(
-        &mesh,
-        start,
-        p(8., 2.),
-        &a,
-        &Obstacles::new(&obs, [a.radius]),
-    )?
-    .pos;
+    let q = Obstacles::new(&obs, [a.radius])
+        .sweep_on_surface(&mesh, start, p(8., 2.), &a)?
+        .pos;
     assert!(q.x > 4.8 && q.x < 5. && q.z < -1., "{q:?}");
     assert!(obs[0].push_out_xz(q, a.radius).is_none());
     Ok(())
@@ -135,14 +110,9 @@ fn a_rounded_ramp_entry_must_still_be_clear_at_the_reprojected_height() -> Resul
         Vec3::splat(0.125),
         false,
     )];
-    let q = on_surface(
-        &mesh,
-        start,
-        ramp(2., 0.),
-        &a,
-        &Obstacles::new(&obs, [a.radius]),
-    )?
-    .pos;
+    let q = Obstacles::new(&obs, [a.radius])
+        .sweep_on_surface(&mesh, start, ramp(2., 0.), &a)?
+        .pos;
     assert!(q.x < 1000. && q.x > 999.99, "{q:?}");
     assert!(obs[0].push_out_xz(q, a.radius).is_none());
     Ok(())
@@ -184,14 +154,14 @@ fn no_transfer_to_the_far_deck_through_a_mid_riser_beam() -> Result<(), Error> {
             };
             let start = nearest_point(&mesh, Vec3::new(x, y, 5.), 0.01, a.mask)?.unwrap();
             let end = p(5. + step * sign, 5.);
-            let clear = on_surface(&mesh, start, end, &a, &Obstacles::new(&[], [a.radius]))?;
+            let clear = Obstacles::new(&[], [a.radius]).sweep_on_surface(&mesh, start, end, &a)?;
             assert!((clear.pos.y - y).abs() > 1.3);
-            let q = on_surface(&mesh, start, end, &a, &candidates)?;
+            let q = candidates.sweep_on_surface(&mesh, start, end, &a)?;
             // The approach can cross other polygons on the same deck.
             assert_eq!(mesh.poly_surface_y(q.poly, q.pos.x, q.pos.z), q.pos.y);
             assert!((q.pos.y - y).abs() < 1e-5, "{up}, step {step}, {q:?}");
             assert_eq!(q.pos.x, 5.);
-            assert_eq!(on_surface(&mesh, q, end, &a, &candidates)?.pos, q.pos);
+            assert_eq!(candidates.sweep_on_surface(&mesh, q, end, &a)?.pos, q.pos);
         }
     }
     Ok(())
@@ -214,14 +184,9 @@ fn the_surface_height_at_the_post_controls_a_ramp_crossing() -> Result<(), Error
             Vec3::splat(0.125),
             false,
         )];
-        let q = on_surface(
-            &mesh,
-            start,
-            p(2., 0.),
-            &a,
-            &Obstacles::new(&obs, [a.radius]),
-        )?
-        .pos;
+        let q = Obstacles::new(&obs, [a.radius])
+            .sweep_on_surface(&mesh, start, p(2., 0.), &a)?
+            .pos;
         assert!(q.distance(ramp(expected, 0.)) < 1e-5, "{height} {q:?}");
     }
     Ok(())
@@ -249,8 +214,8 @@ fn ordered_index_finds_short_and_long_crossings() -> Result<(), Error> {
     for d in [0.5, 1.5, 1.51, 24.] {
         let a = p(-d, 0.);
         let b = p(d, 0.);
-        let q = flat(a, b, r, &indexed)?;
-        assert_eq!(q, flat(a, b, r, &linear)?);
+        let q = indexed.sweep_flat(a, b, r)?;
+        assert_eq!(q, linear.sweep_flat(a, b, r)?);
         assert!((q.x + 0.25).abs() < 1e-5, "{d} {q:?}");
     }
     Ok(())

@@ -9,47 +9,44 @@ use crate::query::{MAX_SURFACE_LEGS, move_along_surface_traced};
 #[cfg(test)]
 mod tests;
 
-pub(super) fn on_surface(
-    mesh: &NavMesh,
-    start: NavPoint,
-    target: Vec3,
-    agent: &NavAgent,
-    obstacles: &Obstacles<'_>,
-) -> Result<NavPoint, Error> {
-    if !obstacles.has_local {
-        return super::move_along_surface(mesh, start, target, agent.mask);
+impl Obstacles<'_> {
+    pub(super) fn sweep_on_surface(
+        &self,
+        mesh: &NavMesh,
+        start: NavPoint,
+        target: Vec3,
+        agent: &NavAgent,
+    ) -> Result<NavPoint, Error> {
+        if !self.has_local {
+            return super::move_along_surface(mesh, start, target, agent.mask);
+        }
+        let mut legs = [(start, start); MAX_SURFACE_LEGS];
+        let mut n = 0;
+        let end = move_along_surface_traced(mesh, start, target, agent.mask, |a, b| {
+            legs[n] = (a, b);
+            n += 1;
+        })?;
+        clip(
+            &legs[..n],
+            end,
+            agent.radius,
+            self,
+            Some((mesh, agent.mask)),
+        )
     }
-    let mut legs = [(start, start); MAX_SURFACE_LEGS];
-    let mut n = 0;
-    let end = move_along_surface_traced(mesh, start, target, agent.mask, |a, b| {
-        legs[n] = (a, b);
-        n += 1;
-    })?;
-    clip(
-        &legs[..n],
-        end,
-        agent.radius,
-        obstacles,
-        Some((mesh, agent.mask)),
-    )
-}
 
-pub(super) fn flat(
-    a: Vec3,
-    b: Vec3,
-    radius: f32,
-    obstacles: &Obstacles<'_>,
-) -> Result<Vec3, Error> {
-    if !obstacles.has_local {
-        return Ok(b);
+    pub(super) fn sweep_flat(&self, a: Vec3, b: Vec3, radius: f32) -> Result<Vec3, Error> {
+        if !self.has_local {
+            return Ok(b);
+        }
+        // No polygon lookup when the caller has disabled surface snapping.
+        let point = |pos| NavPoint {
+            pos,
+            poly: 0,
+            dist_sq: 0.,
+        };
+        Ok(clip(&[(point(a), point(b))], point(b), radius, self, None)?.pos)
     }
-    // No polygon lookup when the caller has disabled surface snapping.
-    let point = |pos| NavPoint {
-        pos,
-        poly: 0,
-        dist_sq: 0.,
-    };
-    Ok(clip(&[(point(a), point(b))], point(b), radius, obstacles, None)?.pos)
 }
 
 fn distance_sq(a: Vec3, b: Vec3) -> f64 {
