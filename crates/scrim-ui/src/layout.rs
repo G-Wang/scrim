@@ -653,6 +653,8 @@ pub struct LayoutScratch {
     pub(crate) rects: Vec<UiRect>,
     pub(crate) effective_rects: Vec<UiRect>,
     pub(crate) computed_scroll_extents: Vec<(f32, f32)>,
+    pub(crate) layout_paddings: Vec<[f32; 4]>,
+    pub(crate) painted_scroll_offsets: Vec<(f32, f32)>,
     pub(crate) clip_rects: Vec<UiRect>,
     pub(crate) glyph_ink_bounds: Vec<Option<(f32, f32, f32, f32)>>,
     pub(crate) paint_order: Vec<NodeId>,
@@ -671,6 +673,8 @@ impl LayoutScratch {
             rects: Vec::with_capacity(128),
             effective_rects: Vec::with_capacity(128),
             computed_scroll_extents: Vec::with_capacity(128),
+            layout_paddings: Vec::with_capacity(128),
+            painted_scroll_offsets: Vec::with_capacity(128),
             clip_rects: Vec::with_capacity(128),
             glyph_ink_bounds: Vec::with_capacity(128),
             paint_order: Vec::with_capacity(128),
@@ -882,6 +886,21 @@ impl UiEngine {
     }
 
     #[inline]
+    pub(crate) fn base_rect_of(&self, id: NodeId) -> Option<UiRect> {
+        self.scratch.rects.get(id.index()).copied()
+    }
+
+    #[inline]
+    pub(crate) fn layout_padding_of(&self, id: NodeId) -> Option<[f32; 4]> {
+        self.scratch.layout_paddings.get(id.index()).copied()
+    }
+
+    #[inline]
+    pub(crate) fn painted_scroll_offset_of(&self, id: NodeId) -> Option<(f32, f32)> {
+        self.scratch.painted_scroll_offsets.get(id.index()).copied()
+    }
+
+    #[inline]
     pub fn clip_rect_of(&self, id: NodeId) -> Option<UiRect> {
         self.scratch.clip_rects.get(id.index()).copied()
     }
@@ -916,12 +935,23 @@ impl UiEngine {
         Ok(id)
     }
 
-    /// Clears all nodes and interaction state while retaining buffer capacities.
+    /// Clears all nodes, interaction state, and per-node scratch snapshots while retaining buffer capacities.
     pub fn clear_tree(&mut self) {
         self.tree.nodes.clear();
         self.tree.child_offsets.clear();
         self.tree.child_indices.clear();
         self.tree.roots.clear();
+        self.scratch.intrinsic_w.clear();
+        self.scratch.intrinsic_h.clear();
+        self.scratch.rects.clear();
+        self.scratch.effective_rects.clear();
+        self.scratch.computed_scroll_extents.clear();
+        self.scratch.layout_paddings.clear();
+        self.scratch.painted_scroll_offsets.clear();
+        self.scratch.clip_rects.clear();
+        self.scratch.glyph_ink_bounds.clear();
+        self.scratch.paint_order.clear();
+        self.scratch.focus_order.clear();
         self.focused = None;
         self.hovered = None;
         self.active = None;
@@ -1331,6 +1361,10 @@ impl UiEngine {
         self.scratch.effective_rects.resize(n, UiRect::default());
         self.scratch.computed_scroll_extents.clear();
         self.scratch.computed_scroll_extents.resize(n, (0.0, 0.0));
+        self.scratch.layout_paddings.clear();
+        self.scratch.layout_paddings.resize(n, [0.0; 4]);
+        self.scratch.painted_scroll_offsets.clear();
+        self.scratch.painted_scroll_offsets.resize(n, (0.0, 0.0));
         self.scratch.clip_rects.clear();
         self.scratch.clip_rects.resize(n, UiRect::default());
         self.scratch.glyph_ink_bounds.clear();
@@ -1706,6 +1740,7 @@ impl UiEngine {
         }
 
         let padding = self.tree.nodes[idx].padding;
+        self.scratch.layout_paddings[idx] = padding;
         let inner = UiRect::new(
             rect.x + padding[3],
             rect.y + padding[0],
@@ -2070,6 +2105,7 @@ impl UiEngine {
         );
         self.scratch.paint_order.clear();
         self.scratch.glyph_ink_bounds.fill(None);
+        self.scratch.painted_scroll_offsets.fill((0.0, 0.0));
 
         // Record any canvases whose generation advanced since last paint (zero allocations).
         for (&id, buf) in &self.assets.canvases {
@@ -2785,7 +2821,11 @@ impl UiEngine {
         let (next_dx, next_dy) = match self.tree.nodes[idx].kind {
             WidgetKind::Scroll {
                 offset_x, offset_y, ..
-            } => (scroll_dx - offset_x, scroll_dy - offset_y),
+            } => {
+                self.scratch.painted_scroll_offsets[idx] =
+                    (canon_f32(offset_x), canon_f32(offset_y));
+                (scroll_dx - offset_x, scroll_dy - offset_y)
+            }
             _ => (scroll_dx, scroll_dy),
         };
         for ci in child_start..child_end {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{decode_suid, encode_suid};
 use crate::layout::UiEngine;
-use crate::tree::{MAX_UI_NODES, NodeId, WidgetKind};
+use crate::tree::{MAX_UI_NODES, NodeId, UiRect, WidgetKind};
 use crate::{canon_f32, ui_err};
 
 /// Maximum scripted operations allowed in a single [`apply_script`] batch.
@@ -92,19 +92,23 @@ pub fn hit_test(engine: &UiEngine, x: f32, y: f32, interactive_only: bool) -> Op
     None
 }
 
-/// Shared 2-tier directional focus target selector used by both [`move_focus`]
-/// and [`crate::qa::evaluate_qa`]:
+/// Shared 2-tier directional focus target selector parameterized by a rect lookup callback,
+/// used by both [`move_focus`] (via [`directional_focus_target`]) and [`crate::qa::evaluate_qa`]
+/// (via non-mutating simulated scroll state):
 /// - Tier 0: candidates overlapping the perpendicular span or inside the ±45° forward cone.
 /// - Tier 1: off-axis half-plane fallback (`primary > 0.5`).
 ///
 /// Ties break deterministically by `(tier, score.to_bits(), NodeId)`.
-pub(crate) fn directional_focus_target(
-    engine: &UiEngine,
+pub(crate) fn directional_focus_target_with<F>(
     focus_order: &[NodeId],
     cur: NodeId,
     dir: FocusDir,
-) -> Option<NodeId> {
-    let cur_rect = engine.rect_of(cur)?;
+    mut rect_of: F,
+) -> Option<NodeId>
+where
+    F: FnMut(NodeId) -> Option<UiRect>,
+{
+    let cur_rect = rect_of(cur)?;
     let cx = cur_rect.center_x();
     let cy = cur_rect.center_y();
 
@@ -113,7 +117,7 @@ pub(crate) fn directional_focus_target(
         if cand == cur {
             continue;
         }
-        let r = engine.rect_of(cand).unwrap_or_default();
+        let r = rect_of(cand).unwrap_or_default();
         let dx = r.center_x() - cx;
         let dy = r.center_y() - cy;
         let (primary, cross, band_overlap) = match dir {
@@ -164,6 +168,47 @@ pub(crate) fn directional_focus_target(
     best.map(|(_, _, id)| id)
 }
 
+/// Shared 2-tier directional focus target selector reading current [`UiEngine::rect_of`].
+pub(crate) fn directional_focus_target(
+    engine: &UiEngine,
+    focus_order: &[NodeId],
+    cur: NodeId,
+    dir: FocusDir,
+) -> Option<NodeId> {
+    directional_focus_target_with(focus_order, cur, dir, |id| engine.rect_of(id))
+}
+
+/// Computes the unclamped `(new_ox, new_oy)` scroll offsets that bring `target_rect` inside
+/// a `Scroll` ancestor's padded viewport (`prect`, `pad`), shared by [`auto_scroll_into_view`]
+/// and [`crate::qa::evaluate_qa`].
+#[inline]
+pub(crate) fn auto_scroll_step_offsets(
+    ox: f32,
+    oy: f32,
+    prect: UiRect,
+    pad: [f32; 4],
+    target_rect: UiRect,
+) -> (f32, f32) {
+    let view_left = prect.x + pad[3];
+    let view_top = prect.y + pad[0];
+    let view_right = prect.right() - pad[1];
+    let view_bottom = prect.bottom() - pad[2];
+
+    let mut new_ox = ox;
+    let mut new_oy = oy;
+    if target_rect.x < view_left {
+        new_ox -= view_left - target_rect.x;
+    } else if target_rect.right() > view_right {
+        new_ox += target_rect.right() - view_right;
+    }
+    if target_rect.y < view_top {
+        new_oy -= view_top - target_rect.y;
+    } else if target_rect.bottom() > view_bottom {
+        new_oy += target_rect.bottom() - view_bottom;
+    }
+    (new_ox, new_oy)
+}
+
 /// Moves keyboard/gamepad focus in direction `dir`, auto-scrolling any enclosing
 /// `Scroll` container so the newly focused node becomes visible.
 pub fn move_focus(engine: &mut UiEngine, dir: FocusDir) -> Result<Option<NodeId>, Error> {
@@ -196,7 +241,7 @@ pub fn move_focus(engine: &mut UiEngine, dir: FocusDir) -> Result<Option<NodeId>
             }
         },
         FocusDir::Up | FocusDir::Down | FocusDir::Left | FocusDir::Right => {
-            let Some(cur) = engine.focused else {
+            let Some(cur) = engine.focused.filter(|f| focus_order.contains(f)) else {
                 let first = focus_order[0];
                 engine.set_focus(Some(first))?;
                 auto_scroll_into_view(engine, first)?;
@@ -245,23 +290,7 @@ pub fn auto_scroll_into_view(engine: &mut UiEngine, target: NodeId) -> Result<()
             let oy = *offset_y;
             let prect = engine.rect_of(pid).unwrap_or_default();
             let pad = engine.tree.nodes[pid.index()].padding;
-            let view_left = prect.x + pad[3];
-            let view_top = prect.y + pad[0];
-            let view_right = prect.right() - pad[1];
-            let view_bottom = prect.bottom() - pad[2];
-
-            let mut new_ox = ox;
-            let mut new_oy = oy;
-            if target_rect.x < view_left {
-                new_ox -= view_left - target_rect.x;
-            } else if target_rect.right() > view_right {
-                new_ox += target_rect.right() - view_right;
-            }
-            if target_rect.y < view_top {
-                new_oy -= view_top - target_rect.y;
-            } else if target_rect.bottom() > view_bottom {
-                new_oy += target_rect.bottom() - view_bottom;
-            }
+            let (new_ox, new_oy) = auto_scroll_step_offsets(ox, oy, prect, pad, target_rect);
             let (cx, cy) = engine.set_scroll_offset(pid, new_ox, new_oy)?;
             if cx.to_bits() != ox.to_bits() || cy.to_bits() != oy.to_bits() {
                 target_rect.x -= cx - ox;
