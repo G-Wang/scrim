@@ -689,6 +689,10 @@ pub fn run_suite() -> Result<HashReport, String> {
         "m8::anim_socket_swing_ik_hash".to_string(),
         case_m8_anim_socket_swing_ik_hash(),
     );
+    cases.insert(
+        "m8::nav_nearest_clear_point_hash".to_string(),
+        case_m8_nav_nearest_clear_point_hash(),
+    );
     HashReport::from_cases(SUITE_NAME, cases)
 }
 
@@ -12901,6 +12905,226 @@ fn case_m8_anim_socket_swing_ik_hash() -> u64 {
     h.finish()
 }
 
+/// Deterministic bounded obstacle-clearance destination query (`nearest_clear_point`, #349):
+/// exercises the exact two-post `[a, b]` / `[b, a]` repro (`0.2 m` reject vs `0.5 m` find with
+/// bit-exact permutation invariance and `find_path_with_diagnostics` `Complete`), rotated box +
+/// cylinder intersection, wall-clipped corridor exit, disconnected height layers, and sloped ramp
+/// vertical-band exit.
+fn case_m8_nav_nearest_clear_point_hash() -> u64 {
+    use scrim_math::glam::Quat;
+    use scrim_math::spatial::quat_from_rotation_y;
+    use scrim_nav::{
+        NavMesh, NavPoint, ObstacleFootprint, ObstacleShape, PathQuery, PathStatus, PolyInput,
+        find_path_with_diagnostics, nearest_clear_point,
+    };
+
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let mut h = Fnv1a64::new();
+    h.write_str("m8::nav_nearest_clear_point_hash");
+
+    let hash_opt = |h: &mut Fnv1a64, np: Option<NavPoint>| match np {
+        None => h.write_u8(0),
+        Some(pt) => {
+            h.write_u8(1);
+            h.write_u32(pt.poly);
+            h.write_vec3(pt.pos);
+            h.write_f32(pt.dist_sq);
+        }
+    };
+
+    // 1. Exact Issue #349 two-post repro + permutation invariance.
+    let quad = NavMesh::from_polys(
+        vec![p(-5.0, -5.0), p(-5.0, 5.0), p(5.0, 5.0), p(5.0, -5.0)],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .expect("quad");
+    let a = ObstacleFootprint::from_pose(
+        p(-0.7, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let b = ObstacleFootprint::from_pose(
+        p(0.7, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let q_ab = PathQuery {
+        obstacles: &[a, b],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let q_ba = PathQuery {
+        obstacles: &[b, a],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let rej = nearest_clear_point(&quad, Vec3::ZERO, 0.2, &q_ab).expect("rej");
+    assert!(rej.is_none());
+    hash_opt(&mut h, rej);
+
+    let r_ab = nearest_clear_point(&quad, Vec3::ZERO, 0.5, &q_ab)
+        .expect("r_ab")
+        .expect("clear");
+    let r_ba = nearest_clear_point(&quad, Vec3::ZERO, 0.5, &q_ba)
+        .expect("r_ba")
+        .expect("clear");
+    assert_eq!(r_ab.poly, r_ba.poly);
+    assert_eq!(r_ab.pos.x.to_bits(), r_ba.pos.x.to_bits());
+    assert_eq!(r_ab.pos.y.to_bits(), r_ba.pos.y.to_bits());
+    assert_eq!(r_ab.pos.z.to_bits(), r_ba.pos.z.to_bits());
+    assert_eq!(r_ab.dist_sq.to_bits(), r_ba.dist_sq.to_bits());
+    let (path, why) =
+        find_path_with_diagnostics(&quad, p(0.0, 3.0), r_ab.pos, &q_ab).expect("path");
+    assert_eq!(path.status, PathStatus::Complete);
+    assert!(why.is_none());
+    hash_opt(&mut h, Some(r_ab));
+
+    // 2. Rotated box + cylinder in corridor & wall-clipped exit.
+    let corridor = NavMesh::from_polys(
+        vec![p(-0.5, -4.0), p(-0.5, 4.0), p(0.5, 4.0), p(0.5, -4.0)],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .expect("corridor");
+    let center_post = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let q_wall = PathQuery {
+        obstacles: &[center_post],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let r_wall = nearest_clear_point(&corridor, p(0.45, 0.0), 0.65, &q_wall)
+        .expect("wall")
+        .expect("wall exit");
+    assert!(center_post.push_out_xz(r_wall.pos, 0.3).is_none());
+    let (pw, ww) =
+        find_path_with_diagnostics(&corridor, p(0.0, -3.0), r_wall.pos, &q_wall).expect("pw");
+    assert_eq!(pw.status, PathStatus::Complete);
+    assert!(ww.is_none());
+    hash_opt(&mut h, Some(r_wall));
+
+    let b_rot = ObstacleFootprint::from_pose(
+        p(-0.5, 0.2),
+        quat_from_rotation_y(0.610_865_24),
+        ObstacleShape::Box,
+        Vec3::new(0.6, 1.0, 0.35),
+        true,
+    );
+    let c_off = ObstacleFootprint::from_pose(
+        p(0.55, -0.15),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let q_mix = PathQuery {
+        obstacles: &[b_rot, c_off],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let r_mix = nearest_clear_point(&quad, Vec3::ZERO, 2.0, &q_mix)
+        .expect("mix")
+        .expect("mix clear");
+    assert!(b_rot.push_out_xz(r_mix.pos, 0.3).is_none());
+    assert!(c_off.push_out_xz(r_mix.pos, 0.3).is_none());
+    let (pm, wm) = find_path_with_diagnostics(&quad, p(0.0, 4.0), r_mix.pos, &q_mix).expect("pm");
+    assert_eq!(pm.status, PathStatus::Complete);
+    assert!(wm.is_none());
+    hash_opt(&mut h, Some(r_mix));
+
+    // 3. Disconnected height layers + sloped ramp vertical-band exit.
+    let decks = NavMesh::from_polys(
+        vec![
+            Vec3::new(-4.0, 0.0, -4.0),
+            Vec3::new(-4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, -4.0),
+            Vec3::new(-4.0, 1.2, -4.0),
+            Vec3::new(-4.0, 1.2, 4.0),
+            Vec3::new(4.0, 1.2, 4.0),
+            Vec3::new(4.0, 1.2, -4.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![4, 5, 6, 7]),
+        ],
+    )
+    .expect("decks");
+    let low_cyl = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.5, 0.2, 2.5),
+        true,
+    );
+    let q_decks = PathQuery {
+        obstacles: &[low_cyl],
+        agent_radius: 0.3,
+        max_vertical_snap: 2.0,
+        ..Default::default()
+    };
+    let r_deck_none = nearest_clear_point(&decks, Vec3::ZERO, 1.0, &q_decks).expect("deck none");
+    assert!(r_deck_none.is_none());
+    hash_opt(&mut h, r_deck_none);
+    let r_deck_some = nearest_clear_point(&decks, Vec3::ZERO, 3.0, &q_decks)
+        .expect("deck some")
+        .expect("lower deck clear exit within 3.0 m");
+    assert_eq!(r_deck_some.poly, 0);
+    assert_eq!(r_deck_some.pos.y, 0.0);
+    assert!(low_cyl.push_out_xz(r_deck_some.pos, 0.3).is_none());
+    hash_opt(&mut h, Some(r_deck_some));
+
+    let ramp = NavMesh::from_polys(
+        vec![
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(4.0, 4.0, 2.0),
+            Vec3::new(4.0, 4.0, -2.0),
+        ],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .expect("ramp");
+    let low_block = ObstacleFootprint::from_pose(
+        Vec3::new(2.0, 0.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(10.0, 0.5, 10.0),
+        true,
+    );
+    let tall_post = ObstacleFootprint::from_pose(
+        Vec3::new(1.0, 1.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.3, 2.0, 0.3),
+        true,
+    );
+    let q_ramp = PathQuery {
+        obstacles: &[low_block, tall_post],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let r_ramp = nearest_clear_point(&ramp, Vec3::new(0.5, 0.5, 0.0), 1.0, &q_ramp)
+        .expect("ramp")
+        .expect("ramp clear");
+    assert!(low_block.push_out_xz(r_ramp.pos, 0.3).is_none());
+    assert!(tall_post.push_out_xz(r_ramp.pos, 0.3).is_none());
+    let (pr, wr) = find_path_with_diagnostics(&ramp, Vec3::new(3.5, 3.5, 0.0), r_ramp.pos, &q_ramp)
+        .expect("pr");
+    assert_eq!(pr.status, PathStatus::Complete);
+    assert!(wr.is_none());
+    hash_opt(&mut h, Some(r_ramp));
+
+    h.finish()
+}
+
 pub fn diff_reports(left: &HashReport, right: &HashReport) -> Result<(), String> {
     if left.schema_version != right.schema_version {
         return Err(format!(
@@ -13350,7 +13574,11 @@ mod tests {
             report.cases.get("m8::anim_socket_swing_ik_hash"),
             Some(&0xe3a2_b474_6cc8_d075)
         );
-        assert_eq!(report.aggregate_hash, 0x1871_a8f2_5206_ce8d);
+        assert_eq!(
+            report.cases.get("m8::nav_nearest_clear_point_hash"),
+            Some(&0x479a_a7b1_4365_a578)
+        );
+        assert_eq!(report.aggregate_hash, 0xea98_0329_75a6_6881);
     }
 
     #[test]

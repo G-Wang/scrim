@@ -5,8 +5,8 @@ use scrim_nav::query::dist_sq_xz;
 use scrim_nav::{
     MAX_NAV_COORD, MAX_POLY_VERTS, NavAgent, NavAgentStatus, NavBuildConfig, NavConfig, NavEvent,
     NavEventKind, NavMesh, NavMeshBuilder, NavObstacle, NavPoint, NavTelemetry, ObstacleFootprint,
-    ObstacleShape, PathQuery, PathStatus, PolyInput, find_path, move_along_surface, nearest_point,
-    raycast_nav,
+    ObstacleShape, PathQuery, PathStatus, PolyInput, find_path, find_path_with_diagnostics,
+    move_along_surface, nearest_clear_point, nearest_point, raycast_nav,
 };
 use serde_json::json;
 
@@ -18214,4 +18214,261 @@ fn issue_347_stationary_peer_barrier_bypass_and_controls() {
         }
         assert!(sj.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
     }
+}
+
+#[test]
+fn issue_349_nearest_clear_point_end_to_end() {
+    let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+    let mesh = NavMesh::from_polys(
+        vec![p(-5.0, -5.0), p(-5.0, 5.0), p(5.0, 5.0), p(5.0, -5.0)],
+        &[PolyInput::new(vec![0, 1, 2, 3])],
+    )
+    .unwrap();
+    let post = |x: f32| {
+        ObstacleFootprint::from_pose(
+            p(x, 0.0),
+            Quat::IDENTITY,
+            ObstacleShape::Cylinder,
+            Vec3::new(0.5, 1.0, 0.5),
+            true,
+        )
+    };
+    let a = post(-0.7);
+    let b = post(0.7);
+
+    // 1. Exact Issue #349 repro: [a], [b], [a, b], [b, a].
+    for obs in [&[a][..], &[b][..]] {
+        let q = PathQuery {
+            obstacles: obs,
+            agent_radius: 0.3,
+            ..Default::default()
+        };
+        let clear = nearest_clear_point(&mesh, Vec3::ZERO, 0.2, &q)
+            .unwrap()
+            .expect("single post must resolve within 0.2 m");
+        let (path, why) = find_path_with_diagnostics(&mesh, p(0.0, 3.0), clear.pos, &q).unwrap();
+        assert_eq!(path.status, PathStatus::Complete, "why={why:?}");
+        assert!(why.is_none());
+    }
+
+    let q_ab = PathQuery {
+        obstacles: &[a, b],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let q_ba = PathQuery {
+        obstacles: &[b, a],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    // 0.2 m search radius rejects both orders; 0.5 m succeeds with bit-exact parity.
+    assert_eq!(
+        nearest_clear_point(&mesh, Vec3::ZERO, 0.2, &q_ab).unwrap(),
+        None
+    );
+    assert_eq!(
+        nearest_clear_point(&mesh, Vec3::ZERO, 0.2, &q_ba).unwrap(),
+        None
+    );
+    let c_ab = nearest_clear_point(&mesh, Vec3::ZERO, 0.5, &q_ab)
+        .unwrap()
+        .expect("[a, b] must resolve within 0.5 m");
+    let c_ba = nearest_clear_point(&mesh, Vec3::ZERO, 0.5, &q_ba)
+        .unwrap()
+        .expect("[b, a] must resolve within 0.5 m");
+    assert_eq!(c_ab.poly, c_ba.poly);
+    assert_eq!(c_ab.pos.x.to_bits(), c_ba.pos.x.to_bits());
+    assert_eq!(c_ab.pos.y.to_bits(), c_ba.pos.y.to_bits());
+    assert_eq!(c_ab.pos.z.to_bits(), c_ba.pos.z.to_bits());
+    assert_eq!(c_ab.dist_sq.to_bits(), c_ba.dist_sq.to_bits());
+    assert!(a.push_out_xz(c_ab.pos, 0.3).is_none());
+    assert!(b.push_out_xz(c_ab.pos, 0.3).is_none());
+    for q in [&q_ab, &q_ba] {
+        let (path, why) = find_path_with_diagnostics(&mesh, p(0.0, 3.0), c_ab.pos, q).unwrap();
+        assert_eq!(path.status, PathStatus::Complete, "why={why:?}");
+        assert!(why.is_none());
+    }
+
+    // 2. Live Sim navigation targeting `c_ab.pos` arrives cleanly with <= 1e-4 peak overlap.
+    let app = nav_app(30);
+    let mut sim = default_sim(&app);
+    sim.world.opaque_mut::<NavMesh>().replace(mesh.clone());
+    for x in [-0.7_f32, 0.7_f32] {
+        let o = sim.world.spawn();
+        sim.world.insert(o, Transform::from_translation(p(x, 0.0)));
+        sim.world.insert(o, NavObstacle::cylinder(0.5, 1.0));
+    }
+    let ag = sim.world.spawn();
+    sim.world
+        .insert(ag, Transform::from_translation(p(0.0, 3.0)));
+    sim.world
+        .insert(ag, NavAgent::new(0.3, 2.5).with_target(c_ab.pos));
+    sim.steps(180).unwrap();
+    assert_eq!(
+        sim.world.column::<NavAgent>().get(ag).unwrap().status,
+        NavAgentStatus::Arrived
+    );
+    assert!(sim.world.resource::<NavTelemetry>().peak_agent_overlap <= 1e-4);
+
+    // 3. Preserves already-clear point (including off-mesh XZ snap with max_displacement = 0.0).
+    let off_mesh_clear = p(8.0, 3.0);
+    let expected = nearest_point(
+        &mesh,
+        off_mesh_clear,
+        q_ab.max_vertical_snap,
+        q_ab.area_mask,
+    )
+    .unwrap()
+    .unwrap();
+    let got_clear = nearest_clear_point(&mesh, off_mesh_clear, 0.0, &q_ab)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_clear.poly, expected.poly);
+    assert_eq!(got_clear.pos.x.to_bits(), expected.pos.x.to_bits());
+    assert_eq!(got_clear.pos.y.to_bits(), expected.pos.y.to_bits());
+    assert_eq!(got_clear.pos.z.to_bits(), expected.pos.z.to_bits());
+    assert_eq!(got_clear.dist_sq.to_bits(), expected.dist_sq.to_bits());
+
+    // 4. Respects disconnected height layers within max_vertical_snap.
+    let two_decks = NavMesh::from_polys(
+        vec![
+            Vec3::new(-4.0, 0.0, -4.0),
+            Vec3::new(-4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, 4.0),
+            Vec3::new(4.0, 0.0, -4.0),
+            Vec3::new(-4.0, 1.2, -4.0),
+            Vec3::new(-4.0, 1.2, 4.0),
+            Vec3::new(4.0, 1.2, 4.0),
+            Vec3::new(4.0, 1.2, -4.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]),
+            PolyInput::new(vec![4, 5, 6, 7]),
+        ],
+    )
+    .unwrap();
+    let lower_blocker = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.5, 0.2, 2.5),
+        true,
+    );
+    let q_decks = PathQuery {
+        obstacles: &[lower_blocker],
+        agent_radius: 0.3,
+        max_vertical_snap: 2.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        nearest_clear_point(&two_decks, Vec3::ZERO, 1.0, &q_decks).unwrap(),
+        None
+    );
+    let deck0_exit = nearest_clear_point(&two_decks, Vec3::ZERO, 3.0, &q_decks)
+        .unwrap()
+        .expect("must exit on deck 0 within 3.0 m");
+    assert_eq!(deck0_exit.poly, 0);
+    assert_eq!(deck0_exit.pos.y, 0.0);
+
+    // 5. Shared-portal edge tie-break under tight max_expansions = 1:
+    //    poly 0 = [-2, 0] (lower index), poly 1 = [0, 2]. Query at (0.5, 0) on poly 1 with
+    //    obstacle covering x > 0 must still accept the clear point at x = 0.0 even when
+    //    `nearest_point` tie-breaks x = 0.0 to lower-indexed portal neighbor poly 0.
+    let split_mesh = NavMesh::from_polys(
+        vec![
+            p(-2.0, -2.0),
+            p(-2.0, 2.0),
+            p(0.0, 2.0),
+            p(0.0, -2.0),
+            p(2.0, 2.0),
+            p(2.0, -2.0),
+        ],
+        &[
+            PolyInput::new(vec![0, 1, 2, 3]), // poly 0: [-2, 0]
+            PolyInput::new(vec![3, 2, 4, 5]), // poly 1: [0, 2]
+        ],
+    )
+    .unwrap();
+    let right_wall = ObstacleFootprint::from_pose(
+        p(1.0, 0.0),
+        Quat::IDENTITY,
+        ObstacleShape::Box,
+        Vec3::new(0.7, 1.0, 2.5),
+        true,
+    );
+    // Inflated x-span = [0.0, 2.0] for agent_radius = 0.3; x = 0.0 is exact boundary (clear!).
+    let q_exp1 = PathQuery {
+        obstacles: &[right_wall],
+        agent_radius: 0.3,
+        max_expansions: 1,
+        ..Default::default()
+    };
+    let seam = nearest_clear_point(&split_mesh, p(0.5, 0.0), 0.6, &q_exp1)
+        .unwrap()
+        .expect("shared portal seam x=0 must remain accepted under max_expansions=1");
+    assert!(seam.pos.x.abs() <= 1e-4, "seam={:?}", seam.pos);
+    assert!(right_wall.push_out_xz(seam.pos, 0.3).is_none());
+    let (p_seam, w_seam) =
+        find_path_with_diagnostics(&split_mesh, p(-1.5, 0.0), seam.pos, &q_exp1).unwrap();
+    assert_eq!(p_seam.status, PathStatus::Complete, "why={w_seam:?}");
+    assert!(w_seam.is_none());
+
+    // 6. Rotated box + cylinder in corridor & non-blocking obstacle ignored.
+    let local_only = ObstacleFootprint::from_pose(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(2.0, 1.0, 2.0),
+        false,
+    );
+    let q_local = PathQuery {
+        obstacles: &[local_only],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    assert_eq!(
+        nearest_clear_point(&mesh, Vec3::ZERO, 0.0, &q_local)
+            .unwrap()
+            .unwrap()
+            .pos,
+        Vec3::ZERO
+    );
+
+    let rot35 = quat_from_rotation_y(0.610_865_24);
+    let b_rot = ObstacleFootprint::from_pose(
+        p(-0.5, 0.2),
+        rot35,
+        ObstacleShape::Box,
+        Vec3::new(0.6, 1.0, 0.35),
+        true,
+    );
+    let c_off = ObstacleFootprint::from_pose(
+        p(0.55, -0.15),
+        Quat::IDENTITY,
+        ObstacleShape::Cylinder,
+        Vec3::new(0.5, 1.0, 0.5),
+        true,
+    );
+    let q_mix1 = PathQuery {
+        obstacles: &[b_rot, c_off, local_only],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let q_mix2 = PathQuery {
+        obstacles: &[local_only, c_off, b_rot],
+        agent_radius: 0.3,
+        ..Default::default()
+    };
+    let m1 = nearest_clear_point(&mesh, Vec3::ZERO, 2.0, &q_mix1)
+        .unwrap()
+        .expect("rotated box + cylinder must clear");
+    let m2 = nearest_clear_point(&mesh, Vec3::ZERO, 2.0, &q_mix2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(m1.pos.x.to_bits(), m2.pos.x.to_bits());
+    assert_eq!(m1.pos.z.to_bits(), m2.pos.z.to_bits());
+    assert!(b_rot.push_out_xz(m1.pos, 0.3).is_none());
+    assert!(c_off.push_out_xz(m1.pos, 0.3).is_none());
+    let (mp, mwhy) = find_path_with_diagnostics(&mesh, p(0.0, 4.0), m1.pos, &q_mix1).unwrap();
+    assert_eq!(mp.status, PathStatus::Complete, "why={mwhy:?}");
 }
