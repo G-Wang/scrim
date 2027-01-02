@@ -162,6 +162,19 @@ fn steady_state_clean_paint_only_and_wrap_cache_hit_perform_zero_heap_allocation
         item.height = SizeSpec::Fixed(24.0);
         eng.add_node(Some(scroll_id), item).unwrap();
     }
+    // Initially clipped `wrap: true` Auto-width label (rect.w != scroll's inner_avail_w):
+    // scrolling it into view on a paint-only frame must still hit TextWrapCache with 0 allocs.
+    let mut wrapped_offscreen = UiNode::new(
+        NodeId(0),
+        Some(scroll_id),
+        WidgetKind::Label {
+            text: "Deferred wrapped row".into(),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    wrapped_offscreen.height = SizeSpec::Fixed(24.0);
+    let _wrapped_offscreen_id = eng.add_node(Some(scroll_id), wrapped_offscreen).unwrap();
 
     // Warmup initial build + paint + rasterization into a reusable framebuffer.
     assert!(eng.update().unwrap());
@@ -186,14 +199,16 @@ fn steady_state_clean_paint_only_and_wrap_cache_hit_perform_zero_heap_allocation
     assert_eq!(allocs_clean, 0, "clean frame must allocate 0 bytes");
     assert_eq!(eng.stats(), before);
 
-    // 2. Paint-only frame (focus + slider + scroll offset + in-place canvas pixel) + rasterize:
-    //    0 layout passes, +1 paint pass, 0 heap allocations.
+    // 2. Paint-only frame (focus + slider + scroll offset revealing clipped wrap:false & wrap:true
+    //    Auto-width labels + in-place canvas pixel) + rasterize:
+    //    0 layout passes, +1 paint pass, 0 wrap_cache misses, 0 heap allocations.
     let layout_before = eng.stats().layout_passes;
     let paint_before = eng.stats().paint_passes;
+    let misses_before_paint = eng.wrap_cache_misses();
     let (_, allocs_paint) = measure_allocs(|| {
         eng.set_focus(Some(slider_id)).unwrap();
         eng.set_slider_value(slider_id, 0.75).unwrap();
-        eng.set_scroll_offset(scroll_id, 0.0, 20.0).unwrap();
+        eng.set_scroll_offset(scroll_id, 0.0, 80.0).unwrap();
         eng.mutate_canvas_in_place(1, |c| {
             c.set_pixel(3, 4, [255, 220, 40, 255]);
         })
@@ -213,6 +228,11 @@ fn steady_state_clean_paint_only_and_wrap_cache_hit_perform_zero_heap_allocation
     assert_eq!(
         allocs_paint, 0,
         "paint-only update + rasterize_rgba8 must allocate 0 bytes"
+    );
+    assert_eq!(
+        eng.wrap_cache_misses(),
+        misses_before_paint,
+        "scrolling initially-clipped wrap:true Auto-width label into view must not miss wrap_cache"
     );
     assert_eq!(eng.stats().layout_passes, layout_before);
     assert_eq!(eng.stats().paint_passes, paint_before + 1);

@@ -654,6 +654,7 @@ pub struct LayoutScratch {
     pub(crate) effective_rects: Vec<UiRect>,
     pub(crate) computed_scroll_extents: Vec<(f32, f32)>,
     pub(crate) clip_rects: Vec<UiRect>,
+    pub(crate) glyph_ink_bounds: Vec<Option<(f32, f32, f32, f32)>>,
     pub(crate) paint_order: Vec<NodeId>,
     pub(crate) focus_order: Vec<NodeId>,
     pub(crate) col_widths: Vec<f32>,
@@ -671,6 +672,7 @@ impl LayoutScratch {
             effective_rects: Vec::with_capacity(128),
             computed_scroll_extents: Vec::with_capacity(128),
             clip_rects: Vec::with_capacity(128),
+            glyph_ink_bounds: Vec::with_capacity(128),
             paint_order: Vec::with_capacity(128),
             focus_order: Vec::with_capacity(64),
             col_widths: Vec::with_capacity(16),
@@ -860,6 +862,10 @@ impl UiEngine {
         &self.scratch.clip_rects
     }
 
+    /// Back-to-front draw order of visible nodes whose layout rect strictly intersects their
+    /// clip rect (`!rect.intersect(clip).is_empty()`), matching [`crate::hit_test`]. Nodes outside
+    /// their clip are omitted even if overhanging quads (focus rings, negative-bearing glyphs,
+    /// overflowing text, or oversized control parts) are emitted into [`Self::display_list`].
     #[inline]
     pub fn paint_order(&self) -> &[NodeId] {
         &self.scratch.paint_order
@@ -1327,6 +1333,8 @@ impl UiEngine {
         self.scratch.computed_scroll_extents.resize(n, (0.0, 0.0));
         self.scratch.clip_rects.clear();
         self.scratch.clip_rects.resize(n, UiRect::default());
+        self.scratch.glyph_ink_bounds.clear();
+        self.scratch.glyph_ink_bounds.resize(n, None);
 
         let roots_len = self.tree.roots.len();
 
@@ -1724,6 +1732,27 @@ impl UiEngine {
             }
         }
 
+        // Warm TextWrapCache for built-in `wrap: true` labels at their final layout `inner.w`
+        // (which may differ from `measure_leaf`'s `inner_avail_w` for `Auto`-width or Row/Grid
+        // labels) so paint-only scrolling an initially clipped label into view never causes a
+        // steady-state cache miss or heap allocation.
+        if self.glyph_atlas.is_none()
+            && !rect.is_empty()
+            && let WidgetKind::Label {
+                ref text,
+                scale,
+                wrap: true,
+            } = self.tree.nodes[idx].kind
+        {
+            self.wrap_cache.wrap_lines(
+                text,
+                inner.w,
+                scale,
+                self.theme.typography.letter_gap_px,
+                true,
+            );
+        }
+
         let child_start = self.tree.child_offsets[idx] as usize;
         let child_end = self.tree.child_offsets[idx + 1] as usize;
         if child_start == child_end {
@@ -2040,6 +2069,7 @@ impl UiEngine {
             self.font_hash(),
         );
         self.scratch.paint_order.clear();
+        self.scratch.glyph_ink_bounds.fill(None);
 
         // Record any canvases whose generation advanced since last paint (zero allocations).
         for (&id, buf) in &self.assets.canvases {
@@ -2096,7 +2126,9 @@ impl UiEngine {
         let node_rad = self.tree.nodes[idx].radius;
 
         if visible_in_clip {
-            self.scratch.paint_order.push(id);
+            if !rect.intersect(clip).is_empty() {
+                self.scratch.paint_order.push(id);
+            }
 
             let pal = self.theme.palette;
             let rad_default = self.theme.radii.sm;
@@ -2114,7 +2146,8 @@ impl UiEngine {
             match self.tree.nodes[idx].kind {
                 WidgetKind::Box => {
                     if node_bg.is_some() || (node_border.is_some() && node_bw > 0.0) {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2135,7 +2168,8 @@ impl UiEngine {
                 }
                 WidgetKind::Label { scale, wrap, .. } => {
                     if let Some(bg) = node_bg {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2157,37 +2191,57 @@ impl UiEngine {
                     let inner_w = dmath::max(0.0, rect.w - padding[1] - padding[3]);
                     let text_x = rect.x + padding[3];
                     let text_y = rect.y + padding[0];
-                    let (span_start, span_len, line_h) = {
-                        let WidgetKind::Label { ref text, .. } = self.tree.nodes[idx].kind else {
-                            unreachable!()
+                    let clip_y0 = clip.y.floor();
+                    let clip_y1 = clip.bottom().ceil();
+                    let clip_x1 = clip.right().ceil();
+                    // Built-in 5x7 glyphs start at (text_x, text_y) with non-negative line and
+                    // character advances, so text starting at/past the clip's bottom or right
+                    // pixel boundary cannot intersect `clip`.
+                    if self.glyph_atlas.is_some()
+                        || (text_y.floor() < clip_y1 && text_x.floor() < clip_x1)
+                    {
+                        let (span_start, span_len, line_h) = {
+                            let WidgetKind::Label { ref text, .. } = self.tree.nodes[idx].kind
+                            else {
+                                unreachable!()
+                            };
+                            if let Some(atlas) = &self.glyph_atlas {
+                                let eff_scale = (scale as f32) * atlas.base_scale();
+                                let (s, l, _) = self.wrap_cache.wrap_lines_with_font(
+                                    text, inner_w, eff_scale, letter_gap, wrap, atlas,
+                                )?;
+                                (s, l, atlas.line_height_px() * eff_scale)
+                            } else {
+                                let (s, l, _) = self
+                                    .wrap_cache
+                                    .wrap_lines(text, inner_w, scale, letter_gap, wrap);
+                                (s, l, (GLYPH_H as f32) * (scale as f32))
+                            }
                         };
-                        if let Some(atlas) = &self.glyph_atlas {
-                            let eff_scale = (scale as f32) * atlas.base_scale();
-                            let (s, l, _) = self.wrap_cache.wrap_lines_with_font(
-                                text, inner_w, eff_scale, letter_gap, wrap, atlas,
+                        let has_atlas = self.glyph_atlas.is_some();
+                        for li in 0..span_len {
+                            let y = text_y + (li as f32) * (line_h + line_gap);
+                            if !has_atlas {
+                                if line_h <= 0.0 || y.floor() >= clip_y1 {
+                                    break;
+                                }
+                                if (y + line_h).ceil() <= clip_y0 {
+                                    continue;
+                                }
+                            }
+                            let (b0, b1) = self.wrap_cache.line_spans[span_start + li];
+                            self.emit_label_slice(
+                                idx,
+                                b0 as usize,
+                                b1 as usize,
+                                text_x,
+                                y,
+                                scale,
+                                fg,
+                                clip,
+                                id,
                             )?;
-                            (s, l, atlas.line_height_px() * eff_scale)
-                        } else {
-                            let (s, l, _) = self
-                                .wrap_cache
-                                .wrap_lines(text, inner_w, scale, letter_gap, wrap);
-                            (s, l, (GLYPH_H as f32) * (scale as f32))
                         }
-                    };
-                    for li in 0..span_len {
-                        let (b0, b1) = self.wrap_cache.line_spans[span_start + li];
-                        let y = text_y + (li as f32) * (line_h + line_gap);
-                        self.emit_label_slice(
-                            idx,
-                            b0 as usize,
-                            b1 as usize,
-                            text_x,
-                            y,
-                            scale,
-                            fg,
-                            clip,
-                            id,
-                        )?;
                     }
                 }
                 WidgetKind::Button { scale, .. } => {
@@ -2205,7 +2259,8 @@ impl UiEngine {
                     } else {
                         rad_default
                     };
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2264,7 +2319,8 @@ impl UiEngine {
                     } else {
                         rad_default
                     };
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2324,7 +2380,8 @@ impl UiEngine {
                     } else {
                         dmath::min(self.theme.radii.pill, rect.h * 0.5)
                     };
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2351,7 +2408,8 @@ impl UiEngine {
                 }
                 WidgetKind::Check { checked, scale, .. } => {
                     if let Some(bg) = node_bg {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2378,7 +2436,8 @@ impl UiEngine {
                         dmath::min(dmath::max(gh + 2.0, 14.0), dmath::max(8.0, rect.h - 4.0));
                     let bx = rect.x + pad_sm;
                     let by = rect.y + dmath::max(0.0, (rect.h - box_sz) * 0.5);
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2403,7 +2462,8 @@ impl UiEngine {
                             dmath::max(2.0, box_sz - inset * 2.0),
                             dmath::max(2.0, box_sz - inset * 2.0),
                         );
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2448,7 +2508,8 @@ impl UiEngine {
                         dmath::max(4.0, rect.w - inset * 2.0),
                         track_h,
                     );
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2467,7 +2528,8 @@ impl UiEngine {
                     )?;
                     let fill_w = track_rect.w * t;
                     if fill_w > 0.0 {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2487,7 +2549,8 @@ impl UiEngine {
                     }
                     let thumb_x = track_rect.x + fill_w - thumb_sz * 0.5;
                     let thumb_y = rect.y + (rect.h - thumb_sz) * 0.5;
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2515,7 +2578,8 @@ impl UiEngine {
                     } else {
                         rect.h * 0.5
                     };
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2534,7 +2598,8 @@ impl UiEngine {
                     )?;
                     let fill_w = rect.w * dmath::clamp(value, 0.0, 1.0);
                     if fill_w > 0.0 {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2560,7 +2625,8 @@ impl UiEngine {
                     thickness_px,
                 } => {
                     // Background full ring
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::None,
                         UiQuad {
@@ -2580,7 +2646,8 @@ impl UiEngine {
                     // Active filled arc
                     let fill_sweep = sweep_rad * dmath::clamp(value, 0.0, 1.0);
                     if fill_sweep > 0.0 {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2600,7 +2667,8 @@ impl UiEngine {
                     }
                 }
                 WidgetKind::Canvas { id: cid, .. } => {
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::Canvas(cid),
                         UiQuad {
@@ -2619,7 +2687,8 @@ impl UiEngine {
                     )?;
                 }
                 WidgetKind::Image { id: iid, .. } => {
-                    self.display_list.push_quad(
+                    push_clipped_quad(
+                        &mut self.display_list,
                         clip,
                         TextureRef::Image(iid),
                         UiQuad {
@@ -2642,7 +2711,8 @@ impl UiEngine {
                 } => {
                     let (_, eff_content_h) = self.effective_scroll_content(idx);
                     if node_bg.is_some() || (node_border.is_some() && node_bw > 0.0) {
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2670,7 +2740,8 @@ impl UiEngine {
                         let max_off = dmath::max(1.0, eff_content_h - inner_h);
                         let t = dmath::clamp(offset_y / max_off, 0.0, 1.0);
                         let thumb_y = bar_y + (inner_h - thumb_h) * t;
-                        self.display_list.push_quad(
+                        push_clipped_quad(
+                            &mut self.display_list,
                             clip,
                             TextureRef::None,
                             UiQuad {
@@ -2731,7 +2802,8 @@ impl UiEngine {
                 rect.w + off * 2.0,
                 rect.h + off * 2.0,
             );
-            self.display_list.push_quad(
+            push_clipped_quad(
+                &mut self.display_list,
                 clip,
                 TextureRef::None,
                 UiQuad {
@@ -2770,6 +2842,7 @@ impl UiEngine {
             return Ok(());
         };
         let slice = &text[b0..b1];
+        let ink_bounds = self.scratch.glyph_ink_bounds.get_mut(node_idx);
         emit_glyph_run(
             slice,
             x,
@@ -2781,6 +2854,7 @@ impl UiEngine {
             node_id,
             &self.font_atlas,
             self.glyph_atlas.as_ref(),
+            ink_bounds,
             &mut self.display_list,
         )
     }
@@ -2808,6 +2882,7 @@ impl UiEngine {
                 .unwrap_or(""),
             _ => "",
         };
+        let ink_bounds = self.scratch.glyph_ink_bounds.get_mut(node_idx);
         emit_glyph_run(
             s,
             x,
@@ -2819,6 +2894,7 @@ impl UiEngine {
             node_id,
             &self.font_atlas,
             self.glyph_atlas.as_ref(),
+            ink_bounds,
             &mut self.display_list,
         )
     }
@@ -2834,6 +2910,7 @@ impl UiEngine {
         clip: UiRect,
         node_id: NodeId,
     ) -> Result<(), Error> {
+        let ink_bounds = self.scratch.glyph_ink_bounds.get_mut(node_id.index());
         emit_glyph_run(
             s,
             x,
@@ -2845,9 +2922,38 @@ impl UiEngine {
             node_id,
             &self.font_atlas,
             self.glyph_atlas.as_ref(),
+            ink_bounds,
             &mut self.display_list,
         )
     }
+}
+
+/// Returns `true` iff `quad_rect` can touch at least one integer pixel inside `clip`'s
+/// rasterized scissor envelope (`[floor(x)..ceil(right), floor(y)..ceil(bottom)]`),
+/// matching `raster::clip_rect_i32` and `raster::draw_quad` so culled quads are
+/// guaranteed to shade zero pixels even under fractional scissor coordinates.
+#[inline]
+fn quad_touches_clip(quad_rect: UiRect, clip: UiRect) -> bool {
+    if quad_rect.is_empty() || clip.is_empty() {
+        return false;
+    }
+    quad_rect.x.floor() < clip.right().ceil()
+        && quad_rect.right().ceil() > clip.x.floor()
+        && quad_rect.y.floor() < clip.bottom().ceil()
+        && quad_rect.bottom().ceil() > clip.y.floor()
+}
+
+#[inline]
+fn push_clipped_quad(
+    display_list: &mut UiDisplayList,
+    clip: UiRect,
+    texture: TextureRef,
+    quad: UiQuad,
+) -> Result<(), Error> {
+    if !quad_touches_clip(quad.rect, clip) {
+        return Ok(());
+    }
+    display_list.push_quad(clip, texture, quad)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2862,6 +2968,7 @@ fn emit_glyph_run(
     node_id: NodeId,
     font_atlas: &FontAtlas,
     glyph_atlas: Option<&GlyphAtlas>,
+    mut ink_bounds: Option<&mut Option<(f32, f32, f32, f32)>>,
     display_list: &mut UiDisplayList,
 ) -> Result<(), Error> {
     if let Some(atlas) = glyph_atlas {
@@ -2880,11 +2987,27 @@ fn emit_glyph_run(
                 let qy = y + (baseline - m.bearing_y_px) * eff_scale;
                 let qw = m.width_px * eff_scale;
                 let qh = m.height_px * eff_scale;
-                display_list.push_quad(
+                let qrect = UiRect::new(qx, qy, qw, qh);
+                if !qrect.is_empty()
+                    && let Some(slot_bounds) = ink_bounds.as_deref_mut()
+                {
+                    let (ql, qt, qr, qb) = (qrect.x, qrect.y, qrect.right(), qrect.bottom());
+                    *slot_bounds = Some(match *slot_bounds {
+                        None => (ql, qt, qr, qb),
+                        Some((l, t, r, b)) => (
+                            dmath::min(l, ql),
+                            dmath::min(t, qt),
+                            dmath::max(r, qr),
+                            dmath::max(b, qb),
+                        ),
+                    });
+                }
+                push_clipped_quad(
+                    display_list,
                     clip,
                     TextureRef::FontAtlas,
                     UiQuad {
-                        rect: UiRect::new(qx, qy, qw, qh),
+                        rect: qrect,
                         uv: entry.uv,
                         fill: fg,
                         border: [0, 0, 0, 0],
@@ -2903,13 +3026,29 @@ fn emit_glyph_run(
         return Ok(());
     }
 
+    if clip.is_empty() {
+        return Ok(());
+    }
     let gw = (GLYPH_W as f32) * (scale as f32);
     let gh = (GLYPH_H as f32) * (scale as f32);
+    if gw <= 0.0 || gh <= 0.0 {
+        return Ok(());
+    }
+    let clip_y0 = clip.y.floor();
+    let clip_y1 = clip.bottom().ceil();
+    if y.floor() >= clip_y1 || (y + gh).ceil() <= clip_y0 {
+        return Ok(());
+    }
+    let clip_x0 = clip.x.floor();
+    let clip_x1 = clip.right().ceil();
     let adv = gw + letter_gap_px;
     let mut cx = x;
     for ch in s.chars() {
+        if cx.floor() >= clip_x1 {
+            break;
+        }
         let g_idx = glyph_index(ch);
-        if ch != ' ' {
+        if ch != ' ' && (cx + gw).ceil() > clip_x0 {
             let uv = font_atlas.uvs[g_idx];
             display_list.push_quad(
                 clip,

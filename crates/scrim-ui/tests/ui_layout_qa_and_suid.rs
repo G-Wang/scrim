@@ -1550,11 +1550,14 @@ fn wrap_cache_arena_overflow_preserves_all_spans_and_snapshot_determinism() {
     let snap = sim.try_snapshot().unwrap();
     let hash_live = sim.hash().unwrap();
     let tel_live = sim.world.try_resource::<UiTelemetry>().unwrap().clone();
-    let (rects_live, quads_live, expected_n0_h) = {
+    let (rects_live, quads_live, expected_heights) = {
         let store = sim.world.try_opaque::<UiStore>().unwrap();
         let eng = store.engine();
-        let exp_h = (MAX_TEXT_BYTES as f32 + 1.0) * 7.0
-            + (MAX_TEXT_BYTES as f32) * eng.theme.typography.line_gap_px;
+        let gap = eng.theme.typography.line_gap_px;
+        let exp_n0 = (MAX_TEXT_BYTES as f32 + 1.0) * 7.0 + (MAX_TEXT_BYTES as f32) * gap;
+        let exp_half =
+            ((MAX_TEXT_BYTES / 2) as f32 + 1.0) * 7.0 + ((MAX_TEXT_BYTES / 2) as f32) * gap;
+        let exp_n3 = 120.0 * 7.0 + 119.0 * gap;
         (
             [
                 eng.rect_of(n0).unwrap(),
@@ -1563,17 +1566,31 @@ fn wrap_cache_arena_overflow_preserves_all_spans_and_snapshot_determinism() {
                 eng.rect_of(n3).unwrap(),
             ],
             eng.display_list().quads.clone(),
-            exp_h,
+            [exp_n0, exp_half, exp_half, exp_n3],
         )
     };
     assert_eq!(
-        rects_live[0].h, expected_n0_h,
+        rects_live[0].h, expected_heights[0],
         "n0 height must reflect all MAX_TEXT_BYTES + 1 lines without truncation"
     );
     assert_eq!(
+        rects_live[1].h, expected_heights[1],
+        "n1 height must reflect all MAX_TEXT_BYTES/2 + 1 lines without truncation"
+    );
+    assert_eq!(
+        rects_live[2].h, expected_heights[2],
+        "n2 height must reflect all MAX_TEXT_BYTES/2 + 1 lines without truncation"
+    );
+    assert_eq!(
+        rects_live[3].h, expected_heights[3],
+        "n3 height must reflect all 120 wrapped lines without truncation"
+    );
+    // Default UiConfig viewport is 1280x720; built-in line pitch is 7 + 3 = 10 px,
+    // so exactly 72 lines (y = 0, 10, ..., 710) per non-empty label intersect the viewport.
+    assert_eq!(
         tel_live.quad_count,
-        (MAX_TEXT_BYTES + 120) as u32,
-        "all 8,192 'b' + 8,192 'c' + 120 wrapped 'Z' glyph quads must be emitted without truncation"
+        (72 * 3) as u32,
+        "all 72 visible lines across n1, n2, n3 must be emitted while off-viewport lines are culled"
     );
 
     // Restore into a fresh Sim (empty wrap_cache measures n0, n1, n2, n3 in root order).
@@ -1606,6 +1623,120 @@ fn wrap_cache_arena_overflow_preserves_all_spans_and_snapshot_determinism() {
     sim.step().unwrap();
     restored.step().unwrap();
     assert_eq!(restored.hash().unwrap(), sim.hash().unwrap());
+
+    // Also prove tail lines of `sn1` ('b' line 8191) and `sn3` ('Z' line 119) paint cleanly
+    // when scrolled into view after genuinely overflowing `MAX_WRAP_SPANS` (32,891 > 32,768).
+    let mut sc_eng = UiEngine::new(320.0, 200.0, UiTheme::default()).unwrap();
+    let mut sc = UiNode::new(
+        NodeId(0),
+        None,
+        WidgetKind::Scroll {
+            content_w: 0.0,
+            content_h: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            show_bar: false,
+        },
+    );
+    sc.width = SizeSpec::Grow(1.0);
+    sc.height = SizeSpec::Grow(1.0);
+    let sc_id = sc_eng.add_node(None, sc).unwrap();
+    let mut sn0 = UiNode::new(
+        NodeId(0),
+        Some(sc_id),
+        WidgetKind::Label {
+            text: "\n".repeat(MAX_TEXT_BYTES),
+            scale: 1,
+            wrap: false,
+        },
+    );
+    sn0.width = SizeSpec::Fixed(8.0);
+    let sn0_id = sc_eng.add_node(Some(sc_id), sn0).unwrap();
+    let sn1 = sc_eng
+        .add_node(
+            Some(sc_id),
+            UiNode::new(
+                NodeId(0),
+                Some(sc_id),
+                WidgetKind::Label {
+                    text: "b\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let _sn2 = sc_eng
+        .add_node(
+            Some(sc_id),
+            UiNode::new(
+                NodeId(0),
+                Some(sc_id),
+                WidgetKind::Label {
+                    text: "c\n".repeat(MAX_TEXT_BYTES / 2),
+                    scale: 1,
+                    wrap: false,
+                },
+            ),
+        )
+        .unwrap();
+    let mut sn3_node = UiNode::new(
+        NodeId(0),
+        Some(sc_id),
+        WidgetKind::Label {
+            text: "Z".repeat(120),
+            scale: 1,
+            wrap: true,
+        },
+    );
+    sn3_node.width = SizeSpec::Fixed(6.0);
+    let sn3 = sc_eng.add_node(Some(sc_id), sn3_node).unwrap();
+    sc_eng.update().unwrap();
+
+    // Scroll to the tail of `sn1` (past sn0 + sn1 - 200 px) and verify final 'b' lines paint.
+    let sn1_tail_off = sc_eng.rect_of(sn0_id).unwrap().h + sc_eng.rect_of(sn1).unwrap().h - 200.0;
+    sc_eng.set_scroll_offset(sc_id, 0.0, sn1_tail_off).unwrap();
+    sc_eng.update().unwrap();
+    let b_idx = (b'b' - 32) as f32;
+    let sn1_tail: Vec<_> = sc_eng
+        .display_list()
+        .quads
+        .iter()
+        .filter(|q| q.node == sn1 && q.kind == scrim_ui::QuadKind::Glyph && q.param0 == b_idx)
+        .collect();
+    assert!(
+        sn1_tail.len() >= 18,
+        "scrolling to sn1 tail after MAX_WRAP_SPANS overflow must paint tail 'b' lines, got {}",
+        sn1_tail.len()
+    );
+    assert!(
+        sn1_tail
+            .iter()
+            .any(|q| q.rect.y >= 175.0 && q.rect.y < 200.0),
+        "sn1's final 'b' line must reach the bottom of the 200px scroll viewport"
+    );
+
+    // Scroll to the very bottom and verify `sn3`'s final wrapped 'Z' tail lines paint.
+    sc_eng.set_scroll_offset(sc_id, 0.0, 1_000_000.0).unwrap();
+    sc_eng.update().unwrap();
+    let z_idx = (b'Z' - 32) as f32;
+    let sn3_tail: Vec<_> = sc_eng
+        .display_list()
+        .quads
+        .iter()
+        .filter(|q| q.node == sn3 && q.kind == scrim_ui::QuadKind::Glyph && q.param0 == z_idx)
+        .collect();
+    assert!(
+        sn3_tail.len() >= 18,
+        "scrolling to bottom after MAX_WRAP_SPANS overflow must paint tail 'Z' lines of sn3, got {}",
+        sn3_tail.len()
+    );
+    assert!(
+        sn3_tail
+            .iter()
+            .any(|q| q.rect.y >= 185.0 && q.rect.y < 200.0),
+        "sn3's final 'Z' line must reach the bottom of the 200px scroll viewport"
+    );
 }
 
 #[test]
@@ -2261,5 +2392,815 @@ fn issue_373_fractional_scroll_restore_matches_paint_only_layout_hit_and_raster(
         assert_eq!(hit_live, None);
         assert_eq!(hit_live, hit_res);
         assert_eq!(rgba_live, rgba_res);
+    }
+}
+
+#[test]
+fn issue_374_clipped_quad_culling_preserves_geometry_overhang_and_hard_cap() {
+    use scrim_ui::{
+        GlyphAtlas, GlyphAtlasDesc, GlyphMetrics, MAX_DISPLAY_QUADS, QuadKind, UiRect,
+        auto_scroll_into_view,
+    };
+
+    // 1. Exact Issue #374 reproduction: 500 two-line 68-char rows inside a 440x96 Scroll.
+    //    Only 4 rows (544 glyphs + 1 scrollbar thumb = 545 quads) enter the display list;
+    //    clipped descendants keep exact geometry, and scrolling / auto_scroll_into_view to
+    //    the last row paints it cleanly.
+    {
+        let mut ui = UiEngine::new(440.0, 96.0, UiTheme::default()).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        let mut rows = Vec::with_capacity(500);
+        for i in 0..500 {
+            let text = if i == 499 {
+                format!("{}\n{}", "Z".repeat(68), "Q".repeat(68))
+            } else {
+                format!("{}\n{}", "a".repeat(68), "b".repeat(68))
+            };
+            let mut n = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Label {
+                    text,
+                    scale: 1,
+                    wrap: false,
+                },
+            );
+            n.height = SizeSpec::Fixed(24.0);
+            n.width = SizeSpec::Grow(1.0);
+            n.focusable = true;
+            rows.push(ui.add_node(Some(root), n).unwrap());
+        }
+        ui.update().unwrap();
+
+        let screen = UiRect::new(0.0, 0.0, 440.0, 96.0);
+        let dl = ui.display_list();
+        assert_eq!(
+            dl.quads.len(),
+            545,
+            "expected exactly 4 visible rows * 136 glyphs + 1 scrollbar thumb"
+        );
+        assert!(
+            dl.quads
+                .iter()
+                .all(|q| !q.rect.intersect(screen).is_empty()),
+            "every submitted quad must intersect the 440x96 viewport"
+        );
+        assert_eq!(
+            ui.paint_order().len(),
+            5,
+            "paint_order must contain only root + 4 visible rows"
+        );
+
+        // Clipped descendant #499 retains exact offscreen geometry and clip rect.
+        let r_last = ui.rect_of(rows[499]).unwrap();
+        assert_eq!(r_last, UiRect::new(0.0, 499.0 * 24.0, 440.0, 24.0));
+        assert_eq!(ui.clip_rect_of(rows[499]).unwrap(), screen);
+        assert_eq!(
+            dl.quads.iter().filter(|q| q.node == rows[499]).count(),
+            0,
+            "off-screen row 499 must submit 0 quads initially"
+        );
+
+        // Scroll to the last row via `auto_scroll_into_view`: row 499 paints and hits cleanly,
+        // while row 0 is culled.
+        auto_scroll_into_view(&mut ui, rows[499]).unwrap();
+        let r_last_scrolled = ui.rect_of(rows[499]).unwrap();
+        assert_eq!(r_last_scrolled, UiRect::new(0.0, 72.0, 440.0, 24.0));
+        assert_eq!(
+            hit_test(&ui, 100.0, 84.0, true),
+            Some(rows[499]),
+            "row 499 must hit-test cleanly after auto_scroll_into_view"
+        );
+        assert_eq!(ui.display_list().quads.len(), 545);
+        assert_eq!(
+            ui.display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == rows[499])
+                .count(),
+            136,
+            "row 499 must emit all 136 visible glyph quads when scrolled into view"
+        );
+        assert_eq!(
+            ui.display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == rows[0])
+                .count(),
+            0,
+            "row 0 must be culled after scrolling to bottom"
+        );
+        let clear = [10, 20, 30, 255];
+        let img = ui.render_image(440, 96, clear).unwrap();
+        let lit_in_last_row = (72..96u32)
+            .flat_map(|y| (0..420u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let o = ((y * 440 + x) * 4) as usize;
+                img.rgba[o..o + 4] != clear
+            })
+            .count();
+        assert!(
+            lit_in_last_row > 200,
+            "row 499 must render visible glyph pixels after scrolling to bottom, got {lit_in_last_row}"
+        );
+    }
+
+    // Helper authored GlyphAtlas with negative-bearing overhanging 'j' and normal 'a', 'W', ' '.
+    let make_test_atlas = || {
+        let mut cmap = std::collections::BTreeMap::new();
+        cmap.insert(' ', 1);
+        cmap.insert('a', 2);
+        cmap.insert('W', 3);
+        cmap.insert('j', 4);
+        let mut bytes = vec![0u8; 64 * 16];
+        for y in 0..10 {
+            for x in 0..40 {
+                bytes[y * 64 + x] = 255;
+            }
+        }
+        GlyphAtlas::new(GlyphAtlasDesc {
+            width: 64,
+            height: 16,
+            bytes,
+            line_height_px: 10.0,
+            baseline_px: 8.0,
+            base_scale: 1.0,
+            revision: 7,
+            fallback_glyph_id: 2,
+            glyphs: vec![
+                GlyphMetrics::space(1, 10.0),
+                GlyphMetrics::from_atlas_rect(2, [0, 0, 5, 8], 5.0, 0.0, 8.0),
+                GlyphMetrics::from_atlas_rect(3, [8, 0, 12, 8], 12.0, 0.0, 8.0),
+                // Overhangs 6 px to the LEFT of pen origin.
+                GlyphMetrics::from_atlas_rect(4, [24, 0, 8, 10], 6.0, -6.0, 8.0),
+            ],
+            cmap,
+        })
+        .unwrap()
+    };
+
+    // 2. Authored GlyphAtlas 500-row ledger succeeds cleanly AND 100%-clipped authored glyphs
+    //    inside a non-Scroll `clip_children: true` Box still emit `W-UI-CLIP` in `evaluate_qa`.
+    {
+        let atlas = make_test_atlas();
+        let mut ui = UiEngine::new(440.0, 96.0, UiTheme::default()).unwrap();
+        ui.set_glyph_atlas(Some(atlas.clone()));
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: true,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        let mut last_row = NodeId(0);
+        for _ in 0..500 {
+            let text = format!("{}\n{}", "a".repeat(68), "a".repeat(68));
+            let mut n = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Label {
+                    text,
+                    scale: 1,
+                    wrap: false,
+                },
+            );
+            n.height = SizeSpec::Fixed(24.0);
+            n.width = SizeSpec::Grow(1.0);
+            last_row = ui.add_node(Some(root), n).unwrap();
+        }
+        ui.update().unwrap();
+        assert_eq!(ui.display_list().quads.len(), 545);
+        ui.set_scroll_offset(root, 0.0, 1_000_000.0).unwrap();
+        ui.update().unwrap();
+        assert_eq!(
+            ui.display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == last_row)
+                .count(),
+            136
+        );
+
+        // 100%-clipped authored glyph `"    W"` (4 spaces = 40 px + 3 px gap > clip width 32 px):
+        // submits 0 glyph quads to the display list yet `evaluate_qa` still flags `W-UI-CLIP`
+        // for `lid`, and a root Label whose sole glyph sits strictly outside the viewport still
+        // emits `W-UI-BOUNDS`.
+        let mut qa_ui = UiEngine::new(120.0, 60.0, UiTheme::default()).unwrap();
+        qa_ui.set_glyph_atlas(Some(atlas));
+        let mut clip_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        clip_box.width = SizeSpec::Fixed(32.0);
+        clip_box.height = SizeSpec::Fixed(24.0);
+        clip_box.clip_children = true;
+        let cid = qa_ui.add_node(None, clip_box).unwrap();
+        let mut lbl = UiNode::new(
+            NodeId(0),
+            Some(cid),
+            WidgetKind::Label {
+                text: "    W".into(),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        lbl.width = SizeSpec::Fixed(32.0);
+        lbl.height = SizeSpec::Fixed(20.0);
+        let lid = qa_ui.add_node(Some(cid), lbl).unwrap();
+
+        // Root label whose rect fits inside the 120x60 viewport (32x20) while its sole glyph 'W'
+        // after 12 spaces sits at x >= 132 > viewport_w=120 (0 quads submitted, W-UI-BOUNDS fired).
+        let mut oob_lbl = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Label {
+                text: format!("{}W", " ".repeat(12)),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        oob_lbl.width = SizeSpec::Fixed(32.0);
+        oob_lbl.height = SizeSpec::Fixed(20.0);
+        let oob_id = qa_ui.add_node(None, oob_lbl).unwrap();
+
+        qa_ui.update().unwrap();
+        assert_eq!(
+            qa_ui
+                .display_list()
+                .quads
+                .iter()
+                .filter(|q| (q.node == lid || q.node == oob_id) && q.kind == QuadKind::Glyph)
+                .count(),
+            0,
+            "100%-clipped glyphs 'W' must be culled from the display list"
+        );
+        let qa = evaluate_qa(&qa_ui, UiQaBudgets::default());
+        assert!(
+            qa.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-CLIP" && w.node == lid.0),
+            "evaluate_qa must emit W-UI-CLIP for 100%-clipped authored glyph on lid: {:?}",
+            qa.warnings
+        );
+        assert!(
+            qa.warnings
+                .iter()
+                .any(|w| w.code == "W-UI-BOUNDS" && w.node == oob_id.0),
+            "evaluate_qa must emit W-UI-BOUNDS for 100%-clipped off-viewport glyph on oob_id: {:?}",
+            qa.warnings
+        );
+    }
+
+    // 3. Non-Scroll `clip_children: true` Box with 500 rows also culls off-clip rows cleanly.
+    {
+        let mut ui = UiEngine::new(440.0, 96.0, UiTheme::default()).unwrap();
+        let mut clip_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        clip_box.width = SizeSpec::Grow(1.0);
+        clip_box.height = SizeSpec::Grow(1.0);
+        clip_box.clip_children = true;
+        let root = ui.add_node(None, clip_box).unwrap();
+        for _ in 0..500 {
+            let text = format!("{}\n{}", "a".repeat(68), "b".repeat(68));
+            let mut n = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Label {
+                    text,
+                    scale: 1,
+                    wrap: false,
+                },
+            );
+            n.height = SizeSpec::Fixed(24.0);
+            n.width = SizeSpec::Grow(1.0);
+            ui.add_node(Some(root), n).unwrap();
+        }
+        ui.update().unwrap();
+        assert_eq!(ui.display_list().quads.len(), 544);
+    }
+
+    // 4. Single huge 500-line Label inside a Scroll culls off-screen lines inside the node itself.
+    {
+        let mut ui = UiEngine::new(440.0, 96.0, UiTheme::default()).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        // 499 lines of "a"*15 + 1 last line of "z"*15 = 7,999 bytes (< MAX_TEXT_BYTES = 16_384).
+        let mut lines = Vec::with_capacity(500);
+        for _ in 0..499 {
+            lines.push("a".repeat(15));
+        }
+        lines.push("z".repeat(15));
+        let lbl_id = ui
+            .add_node(
+                Some(root),
+                UiNode::new(
+                    NodeId(0),
+                    Some(root),
+                    WidgetKind::Label {
+                        text: lines.join("\n"),
+                        scale: 1,
+                        wrap: false,
+                    },
+                ),
+            )
+            .unwrap();
+        ui.update().unwrap();
+        // Pitch = 10 px -> 10 lines (y=0,10,...,90) intersect 0..96 => 150 glyph quads.
+        assert_eq!(ui.display_list().quads.len(), 150);
+        let z_idx = (b'z' - 32) as f32;
+        assert!(
+            ui.display_list()
+                .quads
+                .iter()
+                .all(|q| q.node == lbl_id && q.param0 != z_idx),
+            "last line 'z' must be culled at scroll offset 0"
+        );
+        ui.set_scroll_offset(root, 0.0, 1_000_000.0).unwrap();
+        ui.update().unwrap();
+        let z_count = ui
+            .display_list()
+            .quads
+            .iter()
+            .filter(|q| q.node == lbl_id && q.param0 == z_idx)
+            .count();
+        assert_eq!(
+            z_count, 15,
+            "scrolling to bottom of single 500-line Label must paint all 15 'z' glyphs"
+        );
+    }
+
+    // 5. Focus ring extending from an off-clip focused node INTO clip is NOT falsely culled,
+    //    while a focused node farther off-clip emits 0 quads.
+    {
+        let mut theme = UiTheme::default();
+        theme.focus.ring_offset_px = 4.0;
+        theme.focus.ring_width_px = 2.0;
+        theme.focus.ring_color = [255, 0, 200, 255];
+        let mut ui = UiEngine::new(200.0, 96.0, theme).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        let mut spacer = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        spacer.width = SizeSpec::Fixed(100.0);
+        spacer.height = SizeSpec::Fixed(98.0);
+        ui.add_node(Some(root), spacer).unwrap();
+        let mut near_btn = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "Near".into(),
+                scale: 1,
+            },
+        );
+        near_btn.width = SizeSpec::Fixed(100.0);
+        near_btn.height = SizeSpec::Fixed(24.0);
+        let near_id = ui.add_node(Some(root), near_btn).unwrap();
+        let mut far_btn = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Button {
+                label: "Far".into(),
+                scale: 1,
+            },
+        );
+        far_btn.width = SizeSpec::Fixed(100.0);
+        far_btn.height = SizeSpec::Fixed(24.0);
+        let far_id = ui.add_node(Some(root), far_btn).unwrap();
+
+        // Focus `near_id` (y=98..122, strictly outside 0..96, but ring starts at y=94 < 96).
+        ui.set_focus(Some(near_id)).unwrap();
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(near_id).unwrap().y, 98.0);
+        let ring_quads: Vec<_> = ui
+            .display_list()
+            .quads
+            .iter()
+            .filter(|q| q.node == near_id)
+            .collect();
+        assert_eq!(
+            ring_quads.len(),
+            1,
+            "only the protruding focus ring quad of off-clip near_id should be emitted"
+        );
+        assert_eq!(ring_quads[0].rect.y, 94.0);
+        let clear = [0, 0, 0, 255];
+        let img = ui.render_image(200, 96, clear).unwrap();
+        let ring_px = (94..96u32)
+            .flat_map(|y| (0..104u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let o = ((y * 200 + x) * 4) as usize;
+                img.rgba[o..o + 4] == [255, 0, 200, 255]
+            })
+            .count();
+        assert!(
+            ring_px > 50,
+            "protruding focus ring must shade visible pixels inside clip, got {ring_px}"
+        );
+
+        // Focus `far_id` (y=122..146, ring starts at y=118 >= 96): 0 quads emitted.
+        ui.set_focus(Some(far_id)).unwrap();
+        ui.update().unwrap();
+        assert_eq!(ui.display_list().quads.len(), 0);
+    }
+
+    // 6. Authored GlyphAtlas negative-bearing overhang INTO clip from a node whose rect is
+    //    strictly outside clip must still be painted and rasterized.
+    {
+        let atlas = make_test_atlas();
+        let mut ui = UiEngine::new(100.0, 40.0, UiTheme::default()).unwrap();
+        ui.set_glyph_atlas(Some(atlas));
+        let mut clip_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        clip_box.layout = Layout::Row;
+        clip_box.width = SizeSpec::Fixed(32.0);
+        clip_box.height = SizeSpec::Fixed(24.0);
+        clip_box.clip_children = true;
+        let cid = ui.add_node(None, clip_box).unwrap();
+        let mut pad_box = UiNode::new(NodeId(0), Some(cid), WidgetKind::Box);
+        pad_box.width = SizeSpec::Fixed(34.0);
+        pad_box.height = SizeSpec::Fixed(20.0);
+        ui.add_node(Some(cid), pad_box).unwrap();
+        // Starts at x=34 > clip.right()=32, but 'j' has bearing_x=-6 => ink x=28..36 intersects clip!
+        let mut j_lbl = UiNode::new(
+            NodeId(0),
+            Some(cid),
+            WidgetKind::Label {
+                text: "j".into(),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        j_lbl.fg = Some([255, 255, 0, 255]);
+        let j_id = ui.add_node(Some(cid), j_lbl).unwrap();
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(j_id).unwrap().x, 34.0);
+        assert_eq!(
+            ui.display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == j_id && q.kind == QuadKind::Glyph)
+                .count(),
+            1,
+            "negative-bearing glyph overhanging into clip must not be culled"
+        );
+        let clear = [0, 0, 0, 255];
+        let img = ui.render_image(100, 40, clear).unwrap();
+        let lit = (0..24u32)
+            .flat_map(|y| (28..32u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let o = ((y * 100 + x) * 4) as usize;
+                img.rgba[o..o + 4] == [255, 255, 0, 255]
+            })
+            .count();
+        assert!(
+            lit > 0,
+            "negative-bearing glyph overhang must shade visible pixels in x=28..32"
+        );
+    }
+
+    // 7. Overflowing Label text (horizontal wrap:false AND vertical Fixed-height overflow) +
+    //    oversized Slider thumb & Check box extending beyond tiny off-clip rects INTO clip
+    //    are NOT falsely culled and render visible pixels inside clip.
+    {
+        let mut ui = UiEngine::new(120.0, 60.0, UiTheme::default()).unwrap();
+        let mut scroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 240.0,
+                content_h: 240.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        scroll.width = SizeSpec::Grow(1.0);
+        scroll.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, scroll).unwrap();
+        // Tiny 10x10 Label holding 4 lines of 12 chars: rect is 10x10 at (0, 0),
+        // text extends horizontally to x=71 and vertically to y=37!
+        let mut overflow_lbl = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Label {
+                text: "AAAAAAAAAAAA\nBBBBBBBBBBBB\nCCCCCCCCCCCC\nDDDDDDDDDDDD".into(),
+                scale: 1,
+                wrap: false,
+            },
+        );
+        overflow_lbl.width = SizeSpec::Fixed(10.0);
+        overflow_lbl.height = SizeSpec::Fixed(10.0);
+        let lid = ui.add_node(Some(root), overflow_lbl).unwrap();
+
+        // Slider with tiny 10x2 rect positioned right below overflow_lbl (y=10..12):
+        // track_rect is (6..10, 9..13), thumb is 4x4 at (8..12, 9..13) (`right == 12.0`).
+        let mut tiny_slider = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Slider {
+                value: 1.0,
+                min: 0.0,
+                max: 1.0,
+                step: 0.1,
+            },
+        );
+        tiny_slider.width = SizeSpec::Fixed(10.0);
+        tiny_slider.height = SizeSpec::Fixed(2.0);
+        let sid = ui.add_node(Some(root), tiny_slider).unwrap();
+
+        // Check with tiny 10x2 rect positioned at y=12..14: its 8x8 checkbox sits at
+        // by = rect.y + max(0, (2-8)*0.5) = rect.y, extending to rect.y + 8 (y=12..20)!
+        let mut tiny_check = UiNode::new(
+            NodeId(0),
+            Some(root),
+            WidgetKind::Check {
+                label: "".into(),
+                checked: true,
+                scale: 1,
+            },
+        );
+        tiny_check.width = SizeSpec::Fixed(10.0);
+        tiny_check.height = SizeSpec::Fixed(2.0);
+        let cid = ui.add_node(Some(root), tiny_check).unwrap();
+
+        // Add spacer so Scroll has plenty of scrollable extent on both axes.
+        let mut pad = UiNode::new(NodeId(0), Some(root), WidgetKind::Box);
+        pad.width = SizeSpec::Fixed(200.0);
+        pad.height = SizeSpec::Fixed(200.0);
+        ui.add_node(Some(root), pad).unwrap();
+
+        ui.update().unwrap();
+        // Scroll (15, 12): overflow_lbl rect is (-15..-5, -12..-2) — completely outside clip
+        // on BOTH axes — yet its lines 2..3 (y=8..25) and trailing chars (x=3..56) enter clip!
+        ui.set_scroll_offset(root, 15.0, 12.0).unwrap();
+        ui.update().unwrap();
+        assert!(
+            ui.rect_of(lid)
+                .unwrap()
+                .intersect(ui.clip_rect_of(lid).unwrap())
+                .is_empty()
+        );
+        assert!(
+            ui.display_list()
+                .quads
+                .iter()
+                .filter(|q| q.node == lid && q.kind == QuadKind::Glyph)
+                .count()
+                >= 16,
+            "overflowing text from an off-clip Label rect must still paint visible glyphs"
+        );
+        // Scroll (0, 12): tiny_slider rect is (0..10, -2..0) strictly above clip y=0,
+        // while its 4x4 thumb spans x=8..12, y=-3..+1 (entering clip and shading py=0)!
+        ui.set_scroll_offset(root, 0.0, 12.0).unwrap();
+        ui.update().unwrap();
+        assert!(
+            ui.rect_of(sid)
+                .unwrap()
+                .intersect(ui.clip_rect_of(sid).unwrap())
+                .is_empty()
+        );
+        assert!(
+            ui.display_list()
+                .quads
+                .iter()
+                .any(|q| q.node == sid && q.rect.right() == 12.0 && q.rect.bottom() == 1.0),
+            "Slider thumb quad (8..12, -3..1) extending past tiny off-clip rect must not be culled"
+        );
+        let clear = [0, 0, 0, 255];
+        let img_s = ui.render_image(120, 60, clear).unwrap();
+        let thumb_px = 10usize * 4;
+        assert_ne!(
+            &img_s.rgba[thumb_px..thumb_px + 4],
+            &clear,
+            "Slider thumb pixel at (10, 0) inside clip must be shaded"
+        );
+
+        // Scroll (0, 14): tiny_check rect is (0..10, -2..0) strictly above clip y=0,
+        // while its 8x8 checkbox extends to y=+6 inside clip and shades accent pixels!
+        ui.set_scroll_offset(root, 0.0, 14.0).unwrap();
+        ui.update().unwrap();
+        assert!(
+            ui.rect_of(cid)
+                .unwrap()
+                .intersect(ui.clip_rect_of(cid).unwrap())
+                .is_empty()
+        );
+        assert!(
+            ui.display_list()
+                .quads
+                .iter()
+                .any(|q| q.node == cid && q.rect.w == 8.0 && q.rect.h == 8.0),
+            "Check 8x8 box quad extending past tiny off-clip rect into clip must not be culled"
+        );
+        let img_c = ui.render_image(120, 60, clear).unwrap();
+        let check_lit = (0..6u32)
+            .flat_map(|y| (4..12u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let o = ((y * 120 + x) * 4) as usize;
+                img_c.rgba[o..o + 4] != clear
+            })
+            .count();
+        assert!(
+            check_lit > 10,
+            "overhanging Check box must shade visible pixels inside clip, got {check_lit}"
+        );
+    }
+
+    // 8. Fractional scissor boundary parity (exact y=41.0 bottom edge AND negative-x crossing
+    //    at clip.x = 0.0): `clip.bottom = 40.3` rounds outward to `ceil = 41` in
+    //    `raster::clip_rect_i32`; a quad at `y = 40.4..41.0` shades pixel `py = 40` and MUST NOT
+    //    be culled, whereas a quad at exact `y = 41.0..51.0` shades 0 pixels and IS culled.
+    {
+        let mut ui = UiEngine::new(100.0, 60.0, UiTheme::default()).unwrap();
+        let mut clip_box = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        clip_box.width = SizeSpec::Fixed(100.0);
+        clip_box.height = SizeSpec::Fixed(40.3);
+        clip_box.clip_children = true;
+        let cid = ui.add_node(None, clip_box).unwrap();
+
+        let mut sp = UiNode::new(NodeId(0), Some(cid), WidgetKind::Box);
+        sp.width = SizeSpec::Fixed(100.0);
+        sp.height = SizeSpec::Fixed(40.4);
+        ui.add_node(Some(cid), sp).unwrap();
+
+        // Exact span y = 40.4..41.0 (h = 0.6): encloses pixel center fy = 40.5 -> shaded!
+        let mut edge_box = UiNode::new(NodeId(0), Some(cid), WidgetKind::Box);
+        edge_box.width = SizeSpec::Fixed(100.0);
+        edge_box.height = SizeSpec::Fixed(0.6);
+        edge_box.bg = Some([0, 255, 128, 255]);
+        let edge_id = ui.add_node(Some(cid), edge_box).unwrap();
+
+        // Placed at EXACT y = 40.4 + 0.6 = 41.0 == ceil(40.3): must be culled!
+        let mut below_box = UiNode::new(NodeId(0), Some(cid), WidgetKind::Box);
+        below_box.width = SizeSpec::Fixed(100.0);
+        below_box.height = SizeSpec::Fixed(10.0);
+        below_box.bg = Some([255, 0, 0, 255]);
+        let below_id = ui.add_node(Some(cid), below_box).unwrap();
+
+        ui.update().unwrap();
+        assert_eq!(ui.rect_of(edge_id).unwrap().y, 40.4);
+        assert_eq!(ui.rect_of(below_id).unwrap().y, 41.0);
+        assert!(
+            ui.display_list().quads.iter().any(|q| q.node == edge_id),
+            "quad at y=40.4..41.0 inside fractional clip ceil(40.3)=41 must not be culled"
+        );
+        assert!(
+            !ui.display_list().quads.iter().any(|q| q.node == below_id),
+            "quad at exact y=41.0 == ceil(40.3) must be culled"
+        );
+        let clear = [0, 0, 0, 255];
+        let img = ui.render_image(100, 60, clear).unwrap();
+        let px40 = ((40 * 100 + 50) * 4) as usize;
+        assert_eq!(
+            &img.rgba[px40..px40 + 4],
+            &[0, 255, 128, 255],
+            "pixel py=40 (center 40.5) inside fractional scissor ceil(40.3)=41 must remain shaded"
+        );
+
+        // Negative-x fractional crossing across clip.x = 0.0 inside a horizontal Stack Scroll:
+        // scrolled by ox = 10.1 -> x = -10.1:
+        //   - w = 10.0 => right = -0.1, ceil(-0.1) == 0.0 <= 0.0 => CULLED!
+        //   - w = 10.2 => right = +0.1, ceil(+0.1) == 1.0 >  0.0 => KEPT in display_list!
+        //   - w = 10.7 => right = +0.6 > 0.5 => KEPT and shades pixel px = 0!
+        let mut neg_ui = UiEngine::new(60.0, 20.0, UiTheme::default()).unwrap();
+        let mut hscroll = UiNode::new(
+            NodeId(0),
+            None,
+            WidgetKind::Scroll {
+                content_w: 0.0,
+                content_h: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                show_bar: false,
+            },
+        );
+        hscroll.layout = Layout::Stack;
+        hscroll.width = SizeSpec::Grow(1.0);
+        hscroll.height = SizeSpec::Grow(1.0);
+        let hs_id = neg_ui.add_node(None, hscroll).unwrap();
+
+        let mut wide = UiNode::new(NodeId(0), Some(hs_id), WidgetKind::Box);
+        wide.width = SizeSpec::Fixed(120.0);
+        wide.height = SizeSpec::Fixed(20.0);
+        neg_ui.add_node(Some(hs_id), wide).unwrap();
+
+        let mut b_out = UiNode::new(NodeId(0), Some(hs_id), WidgetKind::Box);
+        b_out.width = SizeSpec::Fixed(10.0);
+        b_out.height = SizeSpec::Fixed(10.0);
+        b_out.bg = Some([255, 0, 0, 255]);
+        let id_out = neg_ui.add_node(Some(hs_id), b_out).unwrap();
+
+        let mut b_touch = UiNode::new(NodeId(0), Some(hs_id), WidgetKind::Box);
+        b_touch.width = SizeSpec::Fixed(10.2);
+        b_touch.height = SizeSpec::Fixed(10.0);
+        b_touch.bg = Some([0, 200, 255, 255]);
+        let id_touch = neg_ui.add_node(Some(hs_id), b_touch).unwrap();
+
+        let mut b_shade = UiNode::new(NodeId(0), Some(hs_id), WidgetKind::Box);
+        b_shade.width = SizeSpec::Fixed(10.7);
+        b_shade.height = SizeSpec::Fixed(10.0);
+        b_shade.bg = Some([0, 255, 64, 255]);
+        let id_shade = neg_ui.add_node(Some(hs_id), b_shade).unwrap();
+
+        neg_ui.update().unwrap();
+        let (ax, _) = neg_ui.set_scroll_offset(hs_id, 10.1, 0.0).unwrap();
+        assert_eq!(ax.to_bits(), 10.1_f32.to_bits());
+        neg_ui.update().unwrap();
+        assert!(!neg_ui.display_list().quads.iter().any(|q| q.node == id_out));
+        assert!(
+            neg_ui
+                .display_list()
+                .quads
+                .iter()
+                .any(|q| q.node == id_touch)
+        );
+        assert!(
+            neg_ui
+                .display_list()
+                .quads
+                .iter()
+                .any(|q| q.node == id_shade)
+        );
+        let neg_img = neg_ui.render_image(60, 20, clear).unwrap();
+        let px0 = ((5 * 60) * 4) as usize;
+        assert_eq!(
+            &neg_img.rgba[px0..px0 + 4],
+            &[0, 255, 64, 255],
+            "negative-x quad extending to x=+0.6 must shade pixel px=0 (center 0.5)"
+        );
+    }
+
+    // 9. Hard MAX_DISPLAY_QUADS cap is preserved for genuinely visible huge display lists.
+    {
+        let mut ui = UiEngine::new(440.0, 96.0, UiTheme::default()).unwrap();
+        let mut stack = UiNode::new(NodeId(0), None, WidgetKind::Box);
+        stack.layout = Layout::Stack;
+        stack.width = SizeSpec::Grow(1.0);
+        stack.height = SizeSpec::Grow(1.0);
+        let root = ui.add_node(None, stack).unwrap();
+        // 500 visible stacked two-line 68-char labels => 68,000 visible quads > MAX_DISPLAY_QUADS.
+        for _ in 0..500 {
+            let text = format!("{}\n{}", "a".repeat(68), "b".repeat(68));
+            let mut n = UiNode::new(
+                NodeId(0),
+                Some(root),
+                WidgetKind::Label {
+                    text,
+                    scale: 1,
+                    wrap: false,
+                },
+            );
+            n.height = SizeSpec::Fixed(24.0);
+            n.width = SizeSpec::Grow(1.0);
+            ui.add_node(Some(root), n).unwrap();
+        }
+        let err = ui
+            .update()
+            .expect_err("genuinely visible > MAX_DISPLAY_QUADS must still fail loudly");
+        assert_eq!(err.code, "E-UI");
+        assert!(
+            err.message
+                .contains(&format!("MAX_DISPLAY_QUADS ({MAX_DISPLAY_QUADS})")),
+            "unexpected error message: {}",
+            err.message
+        );
     }
 }
