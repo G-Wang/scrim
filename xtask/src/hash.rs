@@ -3590,7 +3590,7 @@ fn case_m6_audio_dsp_voices_wav_and_snapshot() -> u64 {
         let mut store = sim_a.world.opaque_mut::<AudioStore>();
         let mut c_noise = Cue::new(2);
         c_noise.gain = 0.04;
-        c_noise.priority = 50;
+        c_noise.priority = Some(50);
         c_noise.looping = Some(true);
         store.play(&c_noise).expect("play noise").expect("started");
     }
@@ -3626,7 +3626,7 @@ fn case_m6_audio_dsp_voices_wav_and_snapshot() -> u64 {
         if t == 5 || t == 12 {
             let mut steal_cue = Cue::spatial(1, Vec3::new(0.0, 0.0, -2.0));
             steal_cue.gain = 0.18;
-            steal_cue.priority = 220;
+            steal_cue.priority = Some(220);
             steal_cue.pitch = 1.0 + 0.1 * (t as f32 / 12.0);
             sim_a
                 .world

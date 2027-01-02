@@ -445,7 +445,7 @@ fn voice_governance_and_click_free_stealing() {
     // 4. Cooldown drop
     let mut c1 = Cue::new(1);
     c1.gain = 0.15;
-    c1.priority = 200;
+    c1.priority = Some(200);
     assert!(state.play(&c1).unwrap().is_some());
     assert!(state.play(&c1).unwrap().is_none());
     assert_eq!(state.stats.drops_by_reason[DropReason::Cooldown.index()], 1);
@@ -453,7 +453,7 @@ fn voice_governance_and_click_free_stealing() {
     // Fill remaining 3 slots with priority 100 voices (total 4/4 active)
     let mut c2 = Cue::new(2);
     c2.gain = 0.15;
-    c2.priority = 100;
+    c2.priority = Some(100);
     for _ in 0..3 {
         assert!(state.play(&c2).unwrap().is_some());
     }
@@ -474,7 +474,7 @@ fn voice_governance_and_click_free_stealing() {
     // 6. Lower-priority cue (50 < 100) CANNOT steal -> BusOrVoiceCap drop
     let mut low_prio = Cue::new(2);
     low_prio.gain = 0.15;
-    low_prio.priority = 50;
+    low_prio.priority = Some(50);
     assert!(state.play(&low_prio).unwrap().is_none());
     assert_eq!(
         state.stats.drops_by_reason[DropReason::BusOrVoiceCap.index()],
@@ -486,7 +486,7 @@ fn voice_governance_and_click_free_stealing() {
         let mut hi = Cue::new(2);
         hi.gain = 0.15;
         hi.pitch = 0.8 + 0.05 * (round as f32);
-        hi.priority = 150;
+        hi.priority = Some(150);
         assert!(state.play(&hi).unwrap().is_some());
         state.mix_blocks(3, &mut scratch, &mut recorder);
     }
@@ -1147,12 +1147,12 @@ fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
 
     // Explicit ClipCap drop while bus & global still have free slots:
     let mut c1_hi = Cue::new(1);
-    c1_hi.priority = 200;
+    c1_hi.priority = Some(200);
     c1_hi.gain = 0.2;
     let vh1 = state.play(&c1_hi).unwrap().unwrap();
 
     let mut c1_lo = Cue::new(1);
-    c1_lo.priority = 100;
+    c1_lo.priority = Some(100);
     assert!(state.play(&c1_lo).unwrap().is_none());
     assert_eq!(state.stats.drops_by_reason[DropReason::ClipCap.index()], 1);
     assert!(state.is_voice_active(vh1));
@@ -1160,12 +1160,12 @@ fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
 
     // Fill Sfx bus (2/2) with high-prio Clip 2, and Music bus (1/1) with low-prio Clip 3.
     let mut c2_hi = Cue::new(2);
-    c2_hi.priority = 220;
+    c2_hi.priority = Some(220);
     c2_hi.gain = 0.2;
     let vh2 = state.play(&c2_hi).unwrap().unwrap();
 
     let mut c3_lo = Cue::new(3);
-    c3_lo.priority = 50;
+    c3_lo.priority = Some(50);
     c3_lo.gain = 0.2;
     let vh3 = state.play(&c3_lo).unwrap().unwrap();
     assert_eq!(state.stats.active_voices, 3);
@@ -1173,7 +1173,7 @@ fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
     // Counterexample A: Clip 1 (Sfx, prio 150) cannot steal Clip 1 (prio 200) or Clip 2 (prio 220).
     // Even though Music has prio 50, Sfx bus is full so Music MUST NOT be stolen!
     let mut c1_mid = Cue::new(1);
-    c1_mid.priority = 150;
+    c1_mid.priority = Some(150);
     assert!(state.play(&c1_mid).unwrap().is_none());
     assert!(state.is_voice_active(vh1));
     assert!(state.is_voice_active(vh2));
@@ -1183,7 +1183,7 @@ fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
 
     // Per-bus stealing: high-prio Music cue steals ONLY Music voice vh3 (never touches Sfx vh1/vh2).
     let mut c3_hi = Cue::new(3);
-    c3_hi.priority = 180;
+    c3_hi.priority = Some(180);
     c3_hi.gain = 0.25;
     let vh3_new = state.play(&c3_hi).unwrap().unwrap();
     assert!(!state.is_voice_active(vh3));
@@ -1195,7 +1195,7 @@ fn atomic_play_governance_caps_mute_and_per_bus_stealing() {
     // Counterexample C: lowered max_voices below current active count drops cleanly without pre-steal.
     state.config.max_voices = 1;
     let mut c2_max = Cue::new(2);
-    c2_max.priority = 255;
+    c2_max.priority = Some(255);
     assert!(state.play(&c2_max).unwrap().is_none());
     assert_eq!(state.stats.stolen, 1);
     assert_eq!(state.stats.active_voices, 3);
@@ -1301,18 +1301,18 @@ fn saud_codec_adversarial_invariants_amplitude_and_utf8_detail() {
         )
         .unwrap();
     let mut c1 = Cue::new(1);
-    c1.priority = 100;
+    c1.priority = Some(100);
     c1.gain = 0.3;
     st.play(&c1).unwrap().unwrap();
     let mut c2 = Cue::new(2);
-    c2.priority = 50;
+    c2.priority = Some(50);
     c2.gain = 0.3;
     st.play(&c2).unwrap().unwrap();
     let mut scratch = MixScratch::new();
     st.mix_block(&mut scratch, &mut NullSink);
     // Steal voice 2 so a live DeclickTail exists too
     let mut c2_hi = Cue::new(2);
-    c2_hi.priority = 200;
+    c2_hi.priority = Some(200);
     c2_hi.gain = 0.3;
     st.play(&c2_hi).unwrap().unwrap();
 
@@ -2499,8 +2499,7 @@ fn stolen_looping_emitter_resumes_without_thrash_or_drop_spam_and_matches_snapsh
     );
     {
         let mut store = sim4.world.opaque_mut::<AudioStore>();
-        let mut burst = Cue::new(3);
-        burst.priority = 200;
+        let burst = Cue::new(3).with_priority(200);
         store.play(&burst).unwrap().unwrap();
     }
     sim4.steps(5).unwrap();
@@ -2688,8 +2687,7 @@ fn looping_emitter_resume_handles_external_stop_cooldown_start_budget_and_disjoi
     // Immediately steal clip 1 with a 17 ms burst; burst ends ~tick 3 while 150 ms cooldown lasts ~tick 10.
     {
         let mut store = sim2.world.opaque_mut::<AudioStore>();
-        let mut c = Cue::new(2);
-        c.priority = 200;
+        let c = Cue::new(2).with_priority(200);
         store.play(&c).unwrap().unwrap();
     }
     sim2.steps(4).unwrap();
@@ -2860,9 +2858,8 @@ fn looping_emitter_resume_handles_external_stop_cooldown_start_budget_and_disjoi
     // Steal via bus_full (Music cap = 1, global cap = 4 has free slots!) using clip 2 prio 200.
     let vh_hi = {
         let mut store = sim4.world.opaque_mut::<AudioStore>();
-        let mut c = Cue::new(2);
+        let mut c = Cue::new(2).with_priority(200);
         c.bus = Some(AudioBus::Music);
-        c.priority = 200;
         c.looping = Some(true);
         store.play(&c).unwrap().unwrap()
     };
@@ -2881,14 +2878,12 @@ fn looping_emitter_resume_handles_external_stop_cooldown_start_budget_and_disjoi
         for _ in 0..10 {
             store.state_mut().mix_block(&mut scratch, &mut NullSink);
         }
-        let mut ca = Cue::new(2);
+        let mut ca = Cue::new(2).with_priority(50);
         ca.bus = Some(AudioBus::Music);
-        ca.priority = 50;
         ca.looping = Some(true);
         let a = store.play(&ca).unwrap().unwrap();
-        let mut cb = Cue::new(1);
+        let mut cb = Cue::new(1).with_priority(50);
         cb.bus = Some(AudioBus::Sfx);
-        cb.priority = 50;
         cb.looping = Some(true);
         let b = store.play(&cb).unwrap().unwrap();
         (a, b)
@@ -3968,4 +3963,286 @@ fn issue_323_reused_audio_cursor_rebinds_cleanly_after_restore_and_clear() {
         ov_rec.indices.last(),
         Some(&(500 + TAP_RING_BLOCKS as u64 + 6))
     );
+}
+
+#[test]
+fn issue_353_clip_meta_priority_inheritance_overrides_and_saud_round_trip() {
+    // 1. Constructor defaults and Cue::finite() preserve None vs Some(p).
+    assert_eq!(Cue::default().priority, None);
+    assert_eq!(Cue::new(1).priority, None);
+    assert_eq!(Cue::spatial(1, Vec3::new(1.0, 0.0, 0.0)).priority, None);
+    assert_eq!(Cue::new(1).with_priority(128).priority, Some(128));
+    assert_eq!(Cue::new(1).finite().unwrap().priority, None);
+    assert_eq!(
+        Cue::new(1).with_priority(128).finite().unwrap().priority,
+        Some(128)
+    );
+
+    // 2. Exact Issue #353 matrix across [250, 1], [1, 250], [200, 200], [0, 0],
+    //    inherited vs explicit, fresh vs SAUD-restored, and Cue::new vs Cue::spatial.
+    for priorities in [[250u8, 1], [1, 250], [200, 200], [0, 0]] {
+        for explicit in [false, true] {
+            for restore in [false, true] {
+                for spatial in [false, true] {
+                    let mut a = AudioState::new(7);
+                    a.set_config(AudioConfig {
+                        max_voices: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    for (id, priority) in [1u32, 2].into_iter().zip(priorities) {
+                        a.bank
+                            .register_pcm(
+                                ClipId(id),
+                                format!("clip{id}"),
+                                SAMPLE_RATE_HZ,
+                                vec![0.125; 480],
+                                0,
+                                480,
+                                ClipMeta {
+                                    priority,
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                    }
+                    if restore {
+                        a = AudioState::from_bytes(&a.to_bytes()).unwrap();
+                    }
+                    let make_cue = |id: u32, prio: u8| {
+                        let c = if spatial {
+                            Cue::spatial(id, Vec3::new(1.0, 0.0, -2.0))
+                        } else {
+                            Cue::new(id)
+                        };
+                        if explicit { c.with_priority(prio) } else { c }
+                    };
+                    let first = make_cue(1, priorities[0]);
+                    let second = make_cue(2, priorities[1]);
+                    let handle = a.play(&first).unwrap().unwrap();
+                    let admitted = a.play(&second).unwrap().is_some();
+
+                    let expect_steal = priorities[1] >= priorities[0];
+                    assert_eq!(
+                        a.is_voice_active(handle),
+                        !expect_steal,
+                        "priorities={priorities:?} explicit={explicit} restore={restore} spatial={spatial}"
+                    );
+                    assert_eq!(
+                        admitted, expect_steal,
+                        "priorities={priorities:?} explicit={explicit} restore={restore} spatial={spatial}"
+                    );
+                    assert_eq!(
+                        a.stats.stolen,
+                        u64::from(expect_steal),
+                        "priorities={priorities:?} explicit={explicit} restore={restore} spatial={spatial}"
+                    );
+                    assert_eq!(
+                        a.stats.drops_by_reason[DropReason::BusOrVoiceCap.index()],
+                        u64::from(!expect_steal),
+                        "priorities={priorities:?} explicit={explicit} restore={restore} spatial={spatial}"
+                    );
+                    // Post-competition SAUD snapshot round-trip remains exact.
+                    assert_eq!(AudioState::from_bytes(&a.to_bytes()).unwrap(), a);
+                }
+            }
+        }
+    }
+
+    // 3. Explicit Some(128) unambiguously overrides ClipMeta.priority both downward and upward.
+    let make_override_state = || {
+        let mut st = AudioState::new(353);
+        st.set_config(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        for (id, prio) in [(1u32, 250u8), (2, 180), (3, 100), (4, 10)] {
+            st.bank
+                .register_pcm(
+                    ClipId(id),
+                    format!("c{id}"),
+                    SAMPLE_RATE_HZ,
+                    vec![0.125; 480],
+                    0,
+                    480,
+                    ClipMeta {
+                        priority: prio,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        st
+    };
+
+    // 3a. Downward override: clip 1 (meta=250) played with Some(128) is stolen by clip 2 (meta=180).
+    let mut st = make_override_state();
+    let h1 = st.play(&Cue::new(1).with_priority(128)).unwrap().unwrap();
+    assert!(st.play(&Cue::new(2)).unwrap().is_some());
+    assert!(!st.is_voice_active(h1));
+    assert_eq!(st.stats.stolen, 1);
+
+    // 3b. Downward override: clip 2 (meta=180) active -> clip 1 with Some(128) is rejected,
+    //     while clip 1 with None (inheriting 250) steals it.
+    let mut st = make_override_state();
+    let h2 = st.play(&Cue::new(2)).unwrap().unwrap();
+    assert!(st.play(&Cue::new(1).with_priority(128)).unwrap().is_none());
+    assert!(st.is_voice_active(h2));
+    assert_eq!(st.stats.stolen, 0);
+    assert_eq!(
+        st.stats.drops_by_reason[DropReason::BusOrVoiceCap.index()],
+        1
+    );
+    assert!(st.play(&Cue::new(1)).unwrap().is_some());
+    assert!(!st.is_voice_active(h2));
+    assert_eq!(st.stats.stolen, 1);
+
+    // 3c. Upward override: clip 3 (meta=100) active -> clip 4 with None (meta=10) is rejected,
+    //     while clip 4 with Some(128) steals it and then resists clip 3 (meta=100).
+    let mut st = make_override_state();
+    let h3 = st.play(&Cue::new(3)).unwrap().unwrap();
+    assert!(st.play(&Cue::new(4)).unwrap().is_none());
+    assert!(st.is_voice_active(h3));
+    let h4 = st.play(&Cue::new(4).with_priority(128)).unwrap().unwrap();
+    assert!(!st.is_voice_active(h3));
+    assert!(st.is_voice_active(h4));
+    assert!(st.play(&Cue::new(3)).unwrap().is_none());
+    assert!(st.is_voice_active(h4));
+
+    // 4. Per-clip ClipCap and per-bus BusOrVoiceCap obey inherited ClipMeta.priority and overrides.
+    let mut st = AudioState::new(354);
+    st.set_config(AudioConfig {
+        max_voices: 8,
+        music_max_voices: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    st.bank
+        .register_pcm(
+            ClipId(10),
+            "solo_sfx",
+            SAMPLE_RATE_HZ,
+            vec![0.1; 480],
+            0,
+            480,
+            ClipMeta {
+                bus: AudioBus::Sfx,
+                priority: 200,
+                max_instances: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    st.bank
+        .register_pcm(
+            ClipId(11),
+            "music_hi",
+            SAMPLE_RATE_HZ,
+            vec![0.1; 480],
+            0,
+            480,
+            ClipMeta {
+                bus: AudioBus::Music,
+                priority: 210,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    st.bank
+        .register_pcm(
+            ClipId(12),
+            "music_lo",
+            SAMPLE_RATE_HZ,
+            vec![0.1; 480],
+            0,
+            480,
+            ClipMeta {
+                bus: AudioBus::Music,
+                priority: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // ClipCap: inherited 200 survives explicit 128, but inherited 200 (200 >= 200) steals it.
+    let s1 = st.play(&Cue::new(10)).unwrap().unwrap();
+    assert!(st.play(&Cue::new(10).with_priority(128)).unwrap().is_none());
+    assert_eq!(st.stats.drops_by_reason[DropReason::ClipCap.index()], 1);
+    assert!(st.is_voice_active(s1));
+    let s2 = st.play(&Cue::new(10)).unwrap().unwrap();
+    assert!(!st.is_voice_active(s1));
+    assert!(st.is_voice_active(s2));
+    // Per-bus cap: Music clip 11 (meta=210) survives Music clip 12 (meta=60), while Sfx stays intact.
+    let m1 = st.play(&Cue::new(11)).unwrap().unwrap();
+    assert!(st.play(&Cue::new(12)).unwrap().is_none());
+    assert!(st.is_voice_active(m1));
+    assert!(st.is_voice_active(s2));
+    assert_eq!(
+        st.stats.drops_by_reason[DropReason::BusOrVoiceCap.index()],
+        1
+    );
+
+    // 5. AudioEmitter concrete priority overrides ClipMeta.priority (including default 128).
+    let (_app, mut sim) = build_audio_sim(355);
+    sim.world.resource_mut::<AudioConfig>().max_voices = 1;
+    sim.world.resource_mut::<AudioConfig>().sfx_max_voices = 1;
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        store
+            .register_pcm(
+                ClipId(1),
+                "high_clip_meta",
+                SAMPLE_RATE_HZ,
+                vec![0.1; 4800],
+                0,
+                4800,
+                ClipMeta {
+                    priority: 250,
+                    looping: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .register_pcm(
+                ClipId(2),
+                "mid_clip_meta",
+                SAMPLE_RATE_HZ,
+                vec![0.1; 4800],
+                0,
+                4800,
+                ClipMeta {
+                    priority: 180,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    // Spawn AudioEmitter with default concrete priority = 128 referencing clip 1 (ClipMeta.priority = 250).
+    let em = sim.world.spawn();
+    sim.world.insert(em, Transform::default());
+    sim.world.insert(
+        em,
+        AudioEmitter {
+            clip_id: 1,
+            playing: true,
+            spatial: false,
+            looping: true,
+            ..AudioEmitter::default()
+        },
+    );
+    sim.step().unwrap();
+    assert_eq!(
+        sim.world
+            .opaque::<AudioStore>()
+            .state()
+            .active_voice_count(),
+        1
+    );
+    // A one-shot Cue::new(2) inherits ClipMeta.priority = 180 > emitter's explicit 128 -> steals!
+    {
+        let mut store = sim.world.opaque_mut::<AudioStore>();
+        assert!(store.play(&Cue::new(2)).unwrap().is_some());
+        assert_eq!(store.state().stats.stolen, 1);
+    }
 }

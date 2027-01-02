@@ -80,9 +80,18 @@ impl AdsrEnv {
 }
 
 /// Per-clip governance metadata enforced deterministically on cue trigger.
+///
+/// [`bus`](Self::bus), [`priority`](Self::priority), and [`looping`](Self::looping)
+/// supply clip-level defaults whenever a [`Cue`](crate::Cue) leaves the matching
+/// `Option` field as `None` (the default for [`Cue::new`](crate::Cue::new) and
+/// [`Cue::spatial`](crate::Cue::spatial)). A `Cue` that sets `Some(...)` — or an ECS
+/// [`AudioEmitter`](crate::AudioEmitter), whose reflected `bus`/`priority`/`looping`
+/// component fields are always explicit overrides — takes precedence over `ClipMeta`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipMeta {
     pub bus: AudioBus,
+    /// Default voice-stealing priority (`0..=255`, higher wins) inherited by cues with
+    /// `Cue::priority == None`.
     pub priority: u8,
     pub cull_range_m: f32,
     pub cooldown_s: f32,
